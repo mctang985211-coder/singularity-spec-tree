@@ -104,6 +104,19 @@ void test('native session records the exact budget assignment, tool schema, and 
     server.close()
     server.closeAllConnections()
   })
+  const prevBaseUrl = process.env.SINGULARITY_SPIKE_BASE_URL
+  const prevRlUrl = process.env.SINGULARITY_PLANNER_RL_BASE_URL
+  delete process.env.SINGULARITY_SPIKE_BASE_URL
+  delete process.env.SINGULARITY_PLANNER_RL_BASE_URL
+  try {
+    await assert.rejects(
+      boot({ apiKey: 'loopback' }),
+      /SINGULARITY_SPIKE_BASE_URL is required/,
+    )
+  } finally {
+    if (prevBaseUrl !== undefined) process.env.SINGULARITY_SPIKE_BASE_URL = prevBaseUrl
+    if (prevRlUrl !== undefined) process.env.SINGULARITY_PLANNER_RL_BASE_URL = prevRlUrl
+  }
   const runtime = await boot({ baseURL: `http://127.0.0.1:${String(address.port)}/v1`, apiKey: 'loopback' })
   const transport = new Transport(runtime.ctx, store)
   try {

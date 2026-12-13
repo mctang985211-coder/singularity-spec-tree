@@ -16,12 +16,14 @@ pnpm lint
 pnpm test
 ```
 
-For live runs against a Chat Completions endpoint supporting streaming usage and tool calls:
+For live runs against a Chat Completions endpoint supporting streaming usage and tool calls, configure `.env` from [.env.example](.env.example) (or pass `SINGULARITY_ENV_FILE`) before running `source ./env.sh`, or export directly:
 
 ```bash
 export SINGULARITY_SPIKE_BASE_URL=https://example.org/v1
 read -rs SINGULARITY_SPIKE_API_KEY
 export SINGULARITY_SPIKE_API_KEY
+# Optional overrides: SINGULARITY_NODE_BIN, SINGULARITY_PYTHON, SINGULARITY_BWRAP,
+# and SINGULARITY_PLANNER_RL_BASE_URL / SINGULARITY_PLANNER_RL_API_KEY for the RL route.
 ```
 
 Model aliases and compaction policies are registered in [cordis.patch.yml](cordis.patch.yml). Built-in offline benchmarks live under [cases/](cases/README.md).

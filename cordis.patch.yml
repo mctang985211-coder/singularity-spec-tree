@@ -63,7 +63,7 @@
           singularity-local:
             apiKeyEnv: SINGULARITY_SPIKE_API_KEY
             api: openai-completions
-            baseURL: !!js ctx.get('launchEnvironment').get('SINGULARITY_SPIKE_BASE_URL').value
+            baseURL: !!js ctx.get('launchEnvironment').get('SINGULARITY_SPIKE_BASE_URL')?.value
             reasoning: high
             retryPolicy:
               mode: normal
@@ -107,7 +107,7 @@
           singularity-planner-rl:
             apiKeyEnv: SINGULARITY_PLANNER_RL_API_KEY
             api: openai-completions
-            baseURL: !!js ctx.get('launchEnvironment').get('SINGULARITY_PLANNER_RL_BASE_URL').value
+            baseURL: !!js ctx.get('launchEnvironment').get('SINGULARITY_PLANNER_RL_BASE_URL')?.value
             reasoning: medium
             retryPolicy:
               mode: normal

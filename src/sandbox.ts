@@ -162,7 +162,7 @@ export class Sandbox {
     options.signal?.throwIfAborted()
     const started = performance.now()
     const max = options.maxOutputBytes ?? 1024 * 1024
-    const child = spawn('/usr/bin/bwrap', this.argv(command), {
+    const child = spawn(process.env.SINGULARITY_BWRAP ?? '/usr/bin/bwrap', this.argv(command), {
       detached: true,
       env: {},
       stdio: ['pipe', 'pipe', 'pipe', 'pipe'],

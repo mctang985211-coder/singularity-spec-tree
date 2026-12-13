@@ -27,6 +27,9 @@ export async function boot(options: BootOptions = {}) {
   if (booting) throw new Error('Only one DSH profile per process is supported')
   const apiKey = options.apiKey ?? process.env.SINGULARITY_SPIKE_API_KEY
   if (!apiKey) throw new Error('SINGULARITY_SPIKE_API_KEY is required')
+  const baseURL = options.baseURL ?? process.env.SINGULARITY_SPIKE_BASE_URL
+  if (!baseURL) throw new Error('SINGULARITY_SPIKE_BASE_URL is required')
+  const plannerRLBaseURL = options.plannerRLBaseURL ?? process.env.SINGULARITY_PLANNER_RL_BASE_URL
   booting = true
   await using lifetime = new AsyncDisposableStack()
   lifetime.defer(() => {
@@ -52,12 +55,8 @@ export async function boot(options: BootOptions = {}) {
   const root = join(dir, 'cordis.yml')
   await writeFile(root, '[]\n')
   const routes = {
-    baseURL:
-      options.baseURL ?? process.env.SINGULARITY_SPIKE_BASE_URL ?? 'http://127.0.0.1:16660/v1',
-    plannerRLBaseURL:
-      options.plannerRLBaseURL ??
-      process.env.SINGULARITY_PLANNER_RL_BASE_URL ??
-      'http://192.168.97.15:18000/v1',
+    baseURL,
+    ...(plannerRLBaseURL ? { plannerRLBaseURL } : {}),
   }
   const rlKey = options.plannerRLApiKey ?? process.env.SINGULARITY_PLANNER_RL_API_KEY
   const profileContext = {
@@ -78,16 +77,26 @@ export async function boot(options: BootOptions = {}) {
         DSH_HOME: home,
         SINGULARITY_SPIKE_API_KEY: apiKey,
         SINGULARITY_SPIKE_BASE_URL: routes.baseURL,
-        SINGULARITY_PLANNER_RL_BASE_URL: routes.plannerRLBaseURL,
+        ...(routes.plannerRLBaseURL ? { SINGULARITY_PLANNER_RL_BASE_URL: routes.plannerRLBaseURL } : {}),
         ...(rlKey ? { SINGULARITY_PLANNER_RL_API_KEY: rlKey } : {}),
       },
     },
   ])
+  const patches = readProfilePatches('spec-tree', profileContext, profile)
+  if (!routes.plannerRLBaseURL) {
+    for (const patch of patches) {
+      for (const entry of patch.insert ?? []) {
+        if (entry.id !== 'llm-pi-ai') continue
+        const cfg = entry.config as { providers?: Record<string, unknown> } | undefined
+        if (cfg?.providers) delete cfg.providers['singularity-planner-rl']
+      }
+    }
+  }
   const resolution = await createRuntimeResolution({ installAnchor: INSTALL_ANCHOR, profile, home })
   const ctx = await bootNative(
     'spec-tree',
     root,
-    readProfilePatches('spec-tree', profileContext, profile),
+    patches,
     async (host) => {
       host.provide('profileContext', profileContext)
       host.provide('launchEnvironment', env)
