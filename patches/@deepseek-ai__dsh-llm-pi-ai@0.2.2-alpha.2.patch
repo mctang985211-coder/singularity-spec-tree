@@ -1,0 +1,107 @@
+diff --git a/lib/index.js b/lib/index.js
+index 0520d6f80b4752e343c2d25790a110b9c6765147..e95665582d8ddf9be6ef8f93990903ab550971ee 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -1547,7 +1547,6 @@ function mapStopReason(message, contextWindow) {
+ */
+ async function* toStreamChunks(events, contextWindow, callerSignal, requestedModel) {
+ 	const toolIds = /* @__PURE__ */ new Map();
+-	let argumentsError;
+ 	for await (const event of events) switch (event.type) {
+ 		case "start": break;
+ 		case "text_start":
+@@ -1604,7 +1603,8 @@ async function* toStreamChunks(events, contextWindow, callerSignal, requestedMod
+ 			const name = partial?.type === "toolCall" ? partial.name : "";
+ 			toolIds.set(event.contentIndex, {
+ 				id,
+-				name
++				name,
++				raw: ""
+ 			});
+ 			yield {
+ 				type: "block-start",
+@@ -1615,6 +1615,7 @@ async function* toStreamChunks(events, contextWindow, callerSignal, requestedMod
+ 		}
+ 		case "toolcall_delta": {
+ 			const known = toolIds.get(event.contentIndex);
++			if (known !== void 0) known.raw += event.delta;
+ 			yield {
+ 				type: "tool-call-delta",
+ 				index: event.contentIndex,
+@@ -1624,11 +1625,9 @@ async function* toStreamChunks(events, contextWindow, callerSignal, requestedMod
+ 			};
+ 			break;
+ 		}
+-		case "toolcall_end":
+-			if (event.toolCall.argumentsError !== void 0) {
+-				argumentsError ??= `Tool call "${event.toolCall.name}": ${event.toolCall.argumentsError}`;
+-				break;
+-			}
++		case "toolcall_end": {
++			const known = toolIds.get(event.contentIndex);
++			const raw = event.toolCall.argumentsError !== void 0 ? known?.raw || event.toolCall.argumentsError.split("\n\nReceived arguments:\n")[1] || "{invalid-json" : JSON.stringify(event.toolCall.arguments);
+ 			yield {
+ 				type: "block-end",
+ 				index: event.contentIndex,
+@@ -1636,16 +1635,16 @@ async function* toStreamChunks(events, contextWindow, callerSignal, requestedMod
+ 					type: "tool-call",
+ 					id: brandString(event.toolCall.id),
+ 					name: event.toolCall.name,
+-					arguments: JSON.stringify(event.toolCall.arguments)
++					arguments: raw
+ 				}
+ 			};
+ 			break;
++		}
+ 		case "done":
+ 			yield {
+ 				type: "usage",
+ 				usage: mapUsage(event.message.usage)
+ 			};
+-			if (argumentsError !== void 0 && event.message.stopReason !== "length") throw new LlmError(argumentsError, "MALFORMED_RESPONSE");
+ 			yield {
+ 				type: "finish",
+ 				reason: mapStopReason(event.message, contextWindow),
+@@ -1999,6 +1998,7 @@ var PiAiAdapter = class extends LlmAdapter {
+ 				}, onReplayDegrade, updates.systemPromptUpdate === "in-history");
+ 				const iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {
+ 					...profileOptions(profile, reasoning, apiKey),
++					fetch: this.config.fetch,
+ 					...options.temperature === void 0 ? {} : { temperature: options.temperature },
+ 					...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },
+ 					...options.sessionId === void 0 ? {} : { sessionId: String(options.sessionId) },
+@@ -2922,6 +2922,7 @@ function apply(ctx, config) {
+ 		profiles,
+ 		resolveApiKey,
+ 		auth,
++		fetch: ctx.get("llmPiAiFetch"),
+ 		resolveAttachments: () => ctx.get("attachments"),
+ 		resolveImageAccess: (attachments, ref) => resolveImageAttachmentAccess(attachments, (hostPath) => ctx.get("fs")?.processPathFromHostPath(hostPath), ref),
+ 		onReplayDegrade: ({ provider, model, reason }) => {
+diff --git a/lib/types/adapter.d.ts b/lib/types/adapter.d.ts
+index 22b2de82eb2bd4dfa3c7129b0f7bc2157e922e1d..136f76b17eac9fd548348b2f0f6b09d80ace2e4a 100644
+--- a/lib/types/adapter.d.ts
++++ b/lib/types/adapter.d.ts
+@@ -32,6 +32,8 @@ import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attac
+ import type { ResolvedPiAiProviderProfile } from './config.ts';
+ /** Constructor options for {@link PiAiAdapter}: the two resolution hooks the plugin owns. */
+ export interface PiAiAdapterOptions {
++    /** Host-owned HTTP transport, passed through to pi-ai's provider requests. */
++    fetch?: typeof globalThis.fetch;
+     /** Current validated profiles by provider route; called once per operation. */
+     profiles: () => ReadonlyMap<string, ResolvedPiAiProviderProfile>;
+     /**
+diff --git a/lib/types/index.d.ts b/lib/types/index.d.ts
+index ebd5ad1f83ecf948ca2a386c3c311859cf92d395..b5df4f0989cfe07556ca1ddcd6703ffd21fcd9da 100644
+--- a/lib/types/index.d.ts
++++ b/lib/types/index.d.ts
+@@ -1,4 +1,9 @@
+ import type { Context } from '@deepseek-ai/cordis';
++declare module '@deepseek-ai/cordis' {
++    interface Context {
++        llmPiAiFetch?: typeof globalThis.fetch;
++    }
++}
+ import { Config } from './config.ts';
+ export { PiAiAdapter } from './adapter.ts';
+ export type { PiAiAdapterOptions } from './adapter.ts';

@@ -1,0 +1,5 @@
+{
+  "planner": "Identify the smallest public observation that would distinguish a correct delivery from a plausible wrong one. Split only where that observation can be checked independently and the parent can use a stable interface. In your decision rationale name the coupling or the independently testable boundary. For each proposed boundary, check one valid example and a near miss that preserves the output shape.",
+  "worker": "Start from the declared outputs and the public acceptance conditions. Exercise a boundary case with an independently derived expected result before submitting. When integrating, run a joint example through the delivered interfaces. If it fails, isolate the first violated public condition and include reproducible evidence in any repair request.",
+  "workerFiles": {}
+}

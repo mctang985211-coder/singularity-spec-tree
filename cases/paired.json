@@ -1,0 +1,14 @@
+{
+  "rounds": 2,
+  "method": "research-method.json",
+  "tasks": [
+    {
+      "family": "sql",
+      "file": "mini-sql-engine/case.json"
+    },
+    {
+      "family": "components",
+      "file": "multi-component-suite/case.json"
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{"order_id": 101, "user_id": 1, "amount": 120.5, "status": "paid"}
+{"order_id": 102, "user_id": 1, "amount": 80.0, "status": "paid"}
+{"order_id": 103, "user_id": 2, "amount": 50.0, "status": "refunded"}
+{"order_id": 104, "user_id": 3, "amount": 200.0, "status": "paid"}
+{"order_id": 105, "user_id": 3, "amount": null, "status": "paid"}
+{"order_id": 106, "user_id": 5, "amount": 30.0, "status": "paid"}

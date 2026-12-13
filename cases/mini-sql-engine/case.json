@@ -1,0 +1,54 @@
+{
+  "name": "mini-sql-engine",
+  "goal": "Implement the mini relational query engine CLI at engine/cli.py satisfying every requirement in /input/spec.md (SQL parser, CSV/JSONL storage loader, hash join, three-valued NULL filtering, GROUP BY/HAVING/ORDER BY/LIMIT, and clean error diagnostics).",
+  "outputs": ["engine"],
+  "feedback": "private",
+  "inputsDir": "inputs",
+  "verifier": {
+    "dir": "verifier",
+    "command": ["/runtime/python3", "/verifier/verify.py"],
+    "timeoutMs": 30000
+  },
+  "method": {
+    "planner": "",
+    "worker": "",
+    "workerFiles": {}
+  },
+  "config": {
+    "models": {
+      "planner": {
+        "provider": "singularity-local",
+        "model": "deepseek-v4.1-flash-1017",
+        "effort": "high",
+        "contextTokens": 700000,
+        "outputTokens": 64000,
+        "toolCalls": 16,
+        "wallMs": 300000
+      },
+      "worker": {
+        "provider": "singularity-local",
+        "model": "deepseek-v4.1-flash-1017",
+        "effort": "high",
+        "contextTokens": 700000,
+        "outputTokens": 64000,
+        "toolCalls": 80,
+        "wallMs": 600000
+      }
+    },
+    "budget": {
+      "requests": 120,
+      "tokens": 4000000,
+      "wallMs": 1200000
+    },
+    "concurrency": 4,
+    "maxDepth": 2,
+    "maxFanout": 4,
+    "maxRevisions": 2,
+    "maxArtifactBytes": 16777216,
+    "commandMs": 30000,
+    "verifyTimeoutMs": 30000,
+    "network": false,
+    "readonly": [],
+    "env": {}
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "name": "multi-component-suite",
+  "goal": "Implement the complete multi-component event analytics suite under suite/ satisfying /input/spec.md: (1) binary framing+CRC32 codec at suite/codec/codec.py, (2) partitioned time-window store at suite/store/store.py, (3) SLA & anomaly report engine at suite/analytics/report.py, and (4) integrated pipeline CLI at suite/pipeline.py.",
+  "outputs": ["suite"],
+  "feedback": "private",
+  "inputsDir": "inputs",
+  "verifier": {
+    "dir": "verifier",
+    "command": ["/runtime/python3", "/verifier/verify.py"],
+    "timeoutMs": 30000
+  },
+  "method": {
+    "planner": "",
+    "worker": "",
+    "workerFiles": {}
+  },
+  "config": {
+    "models": {
+      "planner": {
+        "provider": "singularity-local",
+        "model": "deepseek-v4.1-flash-1017",
+        "effort": "high",
+        "contextTokens": 700000,
+        "outputTokens": 64000,
+        "toolCalls": 16,
+        "wallMs": 300000
+      },
+      "worker": {
+        "provider": "singularity-local",
+        "model": "deepseek-v4.1-flash-1017",
+        "effort": "high",
+        "contextTokens": 700000,
+        "outputTokens": 64000,
+        "toolCalls": 80,
+        "wallMs": 600000
+      }
+    },
+    "budget": {
+      "requests": 160,
+      "tokens": 6000000,
+      "wallMs": 1200000
+    },
+    "concurrency": 4,
+    "maxDepth": 2,
+    "maxFanout": 5,
+    "maxRevisions": 2,
+    "maxArtifactBytes": 16777216,
+    "commandMs": 30000,
+    "verifyTimeoutMs": 30000,
+    "network": false,
+    "readonly": [],
+    "env": {}
+  }
+}

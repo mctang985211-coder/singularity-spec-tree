@@ -1,0 +1,54 @@
+{
+  "name": "smoke-sum",
+  "goal": "Read the JSON array of integers in /input/numbers.json and write their exact decimal integer sum to answer.txt.",
+  "outputs": ["answer.txt"],
+  "feedback": "private",
+  "inputsDir": "inputs",
+  "verifier": {
+    "dir": "verifier",
+    "command": ["/runtime/python3", "/verifier/verify.py"],
+    "timeoutMs": 15000
+  },
+  "method": {
+    "planner": "",
+    "worker": "",
+    "workerFiles": {}
+  },
+  "config": {
+    "models": {
+      "planner": {
+        "provider": "singularity-local",
+        "model": "deepseek-v4.1-flash-1017",
+        "effort": "high",
+        "contextTokens": 700000,
+        "outputTokens": 8192,
+        "toolCalls": 16,
+        "wallMs": 120000
+      },
+      "worker": {
+        "provider": "singularity-local",
+        "model": "deepseek-v4.1-flash-1017",
+        "effort": "low",
+        "contextTokens": 700000,
+        "outputTokens": 8192,
+        "toolCalls": 24,
+        "wallMs": 120000
+      }
+    },
+    "budget": {
+      "requests": 20,
+      "tokens": 200000,
+      "wallMs": 240000
+    },
+    "concurrency": 2,
+    "maxDepth": 2,
+    "maxFanout": 4,
+    "maxRevisions": 1,
+    "maxArtifactBytes": 1048576,
+    "commandMs": 15000,
+    "verifyTimeoutMs": 15000,
+    "network": false,
+    "readonly": [],
+    "env": {}
+  }
+}

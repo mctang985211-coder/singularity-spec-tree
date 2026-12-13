@@ -1,0 +1,22 @@
+diff --git a/lib/index.js b/lib/index.js
+index 613b975a05f5b943c9948ecea3f6e56eaad8c46b..0c4176def1498e62959cf9de81b4d486f9ac3420 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -837,16 +837,9 @@ var BasicCompactionEngine = class extends CompactionEngine {
+ 			ctx.logger.info(`compaction (${trigger}): shadowed ${result.shadowedSeqs.length} surface nodes (seqs ${result.shadowedRange.start}-${result.shadowedRange.end}, ~${result.shadowedTokenCount} tokens)`);
+ 		};
+ 		ctx.on("agent/pre-step", async ({ agent, signal }, next) => {
+-			if (!signal.aborted) try {
++			if (!signal.aborted) {
+ 				const result = await this.compactIfNeeded(agent, "pressure", signal);
+ 				if (result !== null) logResult(result, "step pressure");
+-			} catch (error) {
+-				if (error instanceof TargetPressureConfigError) {
+-					if (this.warnedPressureConfigTargets.has(error.targetKey)) return next();
+-					this.warnedPressureConfigTargets.add(error.targetKey);
+-				}
+-				const message = error instanceof Error ? error.message : String(error);
+-				ctx.logger.warn(`step compaction failed: ${message}; continuing the turn`);
+ 			}
+ 			return next();
+ 		});

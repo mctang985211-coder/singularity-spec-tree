@@ -1,0 +1,43 @@
+diff --git a/lib/index.js b/lib/index.js
+index 8a3b7edbbd4ab3a03d5b2b54b1a28bcd0d2d1c87..e7330c55bca6b34fe08cfa48d3db075dced1c6f8 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -15,7 +15,7 @@ var WorkingDirectoryService = class extends Service {
+ 		"sessionProjections",
+ 		"systemPrompt"
+ 	];
+-	static Config = z.object({ defaultDirectory: z.string() });
++	static Config = z.object({ defaultDirectory: z.string(), requireContext: z.boolean() });
+ 	/** Absolute deployment fallback for Sessions with no recorded original directory. */
+ 	defaultDirectory;
+ 	pending = /* @__PURE__ */ new WeakMap();
+@@ -27,6 +27,7 @@ var WorkingDirectoryService = class extends Service {
+ 		const directory = config.defaultDirectory ?? process.cwd();
+ 		if (!isAbsolute(directory)) throw new Error("working-directory: defaultDirectory must be absolute");
+ 		this.defaultDirectory = directory;
++		this.requireContext = config.requireContext ?? true;
+ 	}
+ 	async [Service.init]() {
+ 		const ctx = this.ctx;
+@@ -45,7 +46,7 @@ var WorkingDirectoryService = class extends Service {
+ 		ctx.systemPrompt.context({
+ 			name: "working-directory:current",
+ 			order: ctx.systemPrompt.getContextOrder("WORKING_DIRECTORY"),
+-			required: true,
++			required: this.requireContext,
+ 			interpolate: false,
+ 			text: (context) => context.agent === void 0 ? "" : this.contextText(context.agent.session)
+ 		});
+diff --git a/lib/types/index.d.ts b/lib/types/index.d.ts
+index 77d0f481f17c25f1d6b2d6b42bddaa7955cda1e1..3b29d8323e3529b32c0caaaaa798b7a985b188e2 100644
+--- a/lib/types/index.d.ts
++++ b/lib/types/index.d.ts
+@@ -41,6 +41,8 @@ declare module '@deepseek-ai/dsh-session-projection/types' {
+ export interface Config {
+     /** Absolute execution-world fallback directory; omitted values use the launch directory. */
+     defaultDirectory?: string;
++    /** Whether runtime suppression must retain the working-directory context. */
++    requireContext?: boolean;
+ }
+ /** One owner for each Session's effective directory and its model-visible changes. */
+ export declare class WorkingDirectoryService extends Service {

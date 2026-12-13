@@ -1,0 +1,5 @@
+{
+  "max_error_rate": 0.1,
+  "max_p95_ms": 200.0,
+  "spike_factor": 5.0
+}
