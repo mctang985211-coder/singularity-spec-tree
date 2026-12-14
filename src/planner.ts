@@ -33,8 +33,7 @@ const CommitPartitionArgs = z.strictObject({
   children: z.array(childContract).min(2),
 })
 
-const TestVerifierArgs = z.strictObject({
-  verifier: verifierSpec,
+const TestVerifierArgs = verifierSpec.extend({
   candidateFiles: z.record(z.string().min(1), z.string()).default({}),
 })
 
@@ -221,12 +220,12 @@ export async function authorChildVerifiers(
     const tools: ToolDefinition[] = [
       tool(
         'test_verifier',
-        'Dry-run a candidate verifier in a fresh sandbox against ephemeral candidateFiles (tiny toy witness or known-bad stub, discarded after the run). Does not commit.',
+        'Dry-run a candidate verifier (same top-level command, files, timeoutMs fields as commit_verifier) in a fresh sandbox against ephemeral candidateFiles (tiny toy witness or known-bad stub, discarded after the run). Does not commit.',
         TestVerifierArgs,
-        (args, exec) =>
+        ({ candidateFiles, ...spec }, exec) =>
           dryRunVerifier(deps, {
-            spec: args.verifier,
-            candidateFiles: args.candidateFiles,
+            spec,
+            candidateFiles,
             inputsRef: node.inputsRef,
             interfaceRef: draft.interfaceRef,
             dependsOn: child.dependsOn,

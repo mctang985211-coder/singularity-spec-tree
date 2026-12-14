@@ -41,7 +41,7 @@ Spec-Tree is a **Verifier-Driven Workflow Exploration, RL Trajectory & RSI Platf
   - Live `step-5 xhigh` verification (`runs/stage0-rebuild-live-20261214/`, `90/90` HTTP 200, Harbor 0.28.0 SDK ATIF validation pass, `0` unlinked subagents, `0` private oracle leaks):
     - `harbor-task-stats` (`4ac625a2`): **pass** (`reward: 1`, `4/4` checks, `6` reqs / `15,792` tokens, `0` unknown, `2/2` SFT, exact single-token ATIF conservation).
     - `multi-component-suite` (`5bf59ac6`, unscaffolded + live `resume` after `analytics` verifier 300s timeout preserving `codec`/`store` admitted draft): **pass** (`84` reqs / `1,139,511` known / `1,192,457` committed tokens, `1` unknown, `13` live `test_verifier` calls catching harness bugs pre-commit, `3/3` structured `submit` near-miss mutations rejected, `2` `spec_conflict` → `planner-repair` cycles, `15/15` non-root sessions with `parentSessionId`, `3/3` ablation rejected, `9` eligible SFT).
-    - Trace finding for Stage 1 polish: flattening `test_verifier` args to top-level `verifierSpec.extend({ candidateFiles })` avoids occasional model `timeoutMs` nesting errors.
+    - Flattened `test_verifier` args to top-level `verifierSpec.extend({ candidateFiles })` after live trace review caught a nested `timeoutMs` error.
 
 ---
 

@@ -1871,13 +1871,15 @@ void test('22. planner-verifier test_verifier dry-runs ephemeral witnesses witho
         const spec = exactTextVerifier('alpha.txt', '42')
         await assert.rejects(
           call('test_verifier', {
-            verifier: { command: ['/runtime/python3', '-c', 'print(1)'], files: { 'v.py': 'print("/candidate")' }, timeoutMs: 5000 },
+            command: ['/runtime/python3', '-c', 'print(1)'],
+            files: { 'v.py': 'print("/candidate")' },
+            timeoutMs: 5000,
             candidateFiles: {},
           }),
           /must execute a declared script file under \/verifier\//,
         )
         const toyPass = (await call('test_verifier', {
-          verifier: spec,
+          ...spec,
           candidateFiles: { 'alpha.txt': '42\n' },
         })) as { passed: boolean; exitCode: number; executionError: string | null }
         assert.equal(toyPass.passed, true)
@@ -1886,7 +1888,7 @@ void test('22. planner-verifier test_verifier dry-runs ephemeral witnesses witho
         assert.equal(req.isComplete?.(), false, 'test_verifier must not commit or conclude the turn')
 
         const badStub = (await call('test_verifier', {
-          verifier: spec,
+          ...spec,
           candidateFiles: { 'alpha.txt': '99\n' },
         })) as { passed: boolean; exitCode: number; executionError: string | null }
         assert.equal(badStub.passed, false)
