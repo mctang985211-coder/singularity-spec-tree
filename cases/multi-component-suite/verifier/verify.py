@@ -54,6 +54,7 @@ with tempfile.TemporaryDirectory() as td:
     bin_path = tdir / 'events.bin'
     dec_path = tdir / 'decoded.jsonl'
     run_cmd([str(CODEC), 'encode', '--in', str(SAMPLE_EVENTS), '--out', str(bin_path)])
+    assert bin_path.is_file(), 'Encoder did not produce events.bin'
     raw = bin_path.read_bytes()
     assert raw[:8] == b'EVLOG001', f'Bad magic header: {raw[:8]!r}'
     # Verify record framing & CRC32 independently
@@ -78,6 +79,7 @@ with tempfile.TemporaryDirectory() as td:
     run_cmd([str(CODEC), 'verify', '--in', str(bin_path)])
     run_cmd([str(CODEC), 'decode', '--in', str(bin_path), '--out', str(dec_path)])
     orig_objs = [json.loads(l) for l in SAMPLE_EVENTS.read_text(encoding='utf-8').splitlines() if l.strip()]
+    assert dec_path.is_file(), 'Decoder did not produce events.jsonl'
     dec_objs = [json.loads(l) for l in dec_path.read_text(encoding='utf-8').splitlines() if l.strip()]
     assert dec_objs == orig_objs, 'Decoded records do not match originals'
 

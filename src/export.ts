@@ -1,20 +1,22 @@
 import { writeFileSync } from 'node:fs'
 import { canonicalize } from 'json-canonicalize'
-import { rootEvidence } from './evidence.ts'
+import { hasPrivateOracle, rootEvidence } from './evidence.ts'
 import { sessionStarts, type SessionStart } from './provenance.ts'
-import { verifierReceipt, type SessionRole, type TaskNode } from './schema.ts'
+import { verifierReceipt, type SessionRole, type TaskNode, type VerifierReceipt } from './schema.ts'
 import type { Store } from './store.ts'
+import {
+  complete,
+  parseDshTrace,
+  parseTrace,
+  traceValidity,
+  unwrapToolError,
+  type ParsedTrace,
+  type SftMessage,
+  type TraceValidity,
+} from './trace.ts'
 
-export type SftMessage =
-  | { role: 'system' | 'user'; content: string; loss_mask: 0 }
-  | {
-      role: 'assistant'
-      content: string | null
-      reasoning_content?: string
-      tool_calls?: { id: string; type: 'function'; function: { name: string; arguments?: string } }[]
-      loss_mask: 1
-    }
-  | { role: 'tool'; tool_call_id: string; content: string; loss_mask: 0 }
+export { complete, parseDshTrace, traceValidity, unwrapToolError }
+export type { SftMessage, TraceValidity }
 
 export type SpecAlignment =
   | 'superseded'
@@ -41,118 +43,12 @@ export type ExportedTrajectory = {
   provider: string
   model: string
   rootVerdict: string
+  reward?: number
+  metrics?: VerifierReceipt['metrics']
   specAlignment: SpecAlignment
   sftEligible: boolean
   tools: unknown[]
   messages: SftMessage[]
-}
-
-type TraceBlock =
-  | { type: 'text'; text?: string }
-  | { type: 'reasoning'; text?: string }
-  | { type: 'tool-call'; id?: string; name?: string; arguments?: string }
-
-function joinText(blocks: readonly TraceBlock[] | undefined): string {
-  return (blocks ?? [])
-    .filter((b): b is { type: 'text'; text?: string } => b.type === 'text')
-    .map((b) => b.text ?? '')
-    .join('\n')
-}
-
-export function parseDshTrace(jsonl: string): SftMessage[] {
-  const messages: SftMessage[] = []
-  for (const raw of jsonl.split('\n')) {
-    const line = raw.trim()
-    if (!line) continue
-    const ev = JSON.parse(line) as { type?: string; data?: Record<string, unknown> }
-    const data = ev.data ?? {}
-    if (ev.type === 'system/message') {
-      const msg = data.message as { content?: TraceBlock[] } | undefined
-      messages.push({ role: 'system', content: joinText(msg?.content), loss_mask: 0 })
-    } else if (ev.type === 'user/message') {
-      const blocks =
-        (data.content as TraceBlock[] | undefined) ??
-        ((data.message as { content?: TraceBlock[] } | undefined)?.content)
-      messages.push({ role: 'user', content: joinText(blocks), loss_mask: 0 })
-    } else if (ev.type === 'assistant/message') {
-      const msg = data.message as { content?: TraceBlock[] } | undefined
-      const blocks = msg?.content ?? []
-      const text = joinText(blocks)
-      const reasoning = blocks
-        .filter((b): b is { type: 'reasoning'; text?: string } => b.type === 'reasoning')
-        .map((b) => b.text ?? '')
-        .join('\n')
-      const calls = blocks
-        .filter(
-          (b): b is { type: 'tool-call'; id?: string; name?: string; arguments?: string } =>
-            b.type === 'tool-call',
-        )
-        .map((b) => ({
-          id: b.id ?? '',
-          type: 'function' as const,
-          function: { name: b.name ?? '', arguments: b.arguments },
-        }))
-      messages.push({
-        role: 'assistant',
-        content: text || null,
-        ...(reasoning ? { reasoning_content: reasoning } : {}),
-        ...(calls.length ? { tool_calls: calls } : {}),
-        loss_mask: 1,
-      })
-    } else if (ev.type === 'tool/result') {
-      const msg = data.message as { toolCallId?: string; content?: TraceBlock[] } | undefined
-      messages.push({
-        role: 'tool',
-        tool_call_id: msg?.toolCallId ?? '',
-        content: joinText(msg?.content),
-        loss_mask: 0,
-      })
-    }
-  }
-  if (jsonl.length && !messages.length) throw new Error('DSH trace contains no recognized message events')
-  return messages
-}
-
-export type TraceValidity = 'valid' | 'malformed-tool-args' | 'incomplete'
-
-export function traceValidity(messages: readonly SftMessage[]): TraceValidity {
-  const pending = new Set<string>()
-  const ids = new Set<string>()
-  let user = false
-  let assistant = false
-  let malformedArgs = false
-  for (const m of messages) {
-    if (m.role === 'tool') {
-      if (!pending.delete(m.tool_call_id)) return malformedArgs ? 'malformed-tool-args' : 'incomplete'
-      continue
-    }
-    if (pending.size) return malformedArgs ? 'malformed-tool-args' : 'incomplete'
-    if (m.role === 'user' && m.content) user = true
-    if (m.role !== 'assistant') continue
-    if (!user || (!m.content && !m.tool_calls?.length && !m.reasoning_content)) return 'incomplete'
-    assistant = true
-    for (const call of m.tool_calls ?? []) {
-      if (!call.id || ids.has(call.id) || !call.function.name) return 'incomplete'
-      if (typeof call.function.arguments !== 'string') {
-        malformedArgs = true
-      } else {
-        try {
-          const args: unknown = JSON.parse(call.function.arguments)
-          if (!args || typeof args !== 'object' || Array.isArray(args)) malformedArgs = true
-        } catch {
-          malformedArgs = true
-        }
-      }
-      ids.add(call.id)
-      pending.add(call.id)
-    }
-  }
-  if (!assistant || pending.size) return 'incomplete'
-  return malformedArgs ? 'malformed-tool-args' : 'valid'
-}
-
-export function complete(messages: readonly SftMessage[]): boolean {
-  return traceValidity(messages) === 'valid'
 }
 
 export function messageIdentity(messages: readonly SftMessage[]) {
@@ -165,7 +61,14 @@ export function messageIdentity(messages: readonly SftMessage[]) {
       tool_calls: message.tool_calls.map((call) => {
         ids.set(call.id, ids.size)
         const args = call.function.arguments
-        const normalized = args === undefined ? undefined : canonicalize(JSON.parse(args))
+        let normalized: string | undefined = args
+        if (args !== undefined) {
+          try {
+            normalized = canonicalize(JSON.parse(args))
+          } catch {
+            normalized = args
+          }
+        }
         return { ...call, id: ids.get(call.id), function: { ...call.function, arguments: normalized } }
       }),
     }
@@ -201,11 +104,12 @@ export function submittedDelivery(messages: readonly SftMessage[], node: TaskNod
       continue
     }
     if (!node.deliveryRef || !('deliveryRef' in result) || result.deliveryRef !== node.deliveryRef) {
-      return false
+      continue
     }
-    return node.feedback === 'private'
+    const receiptMatches = node.feedback === 'private'
       ? !('receiptRef' in result)
       : 'receiptRef' in result && result.receiptRef === node.receiptRef
+    if (receiptMatches) return true
   }
   return false
 }
@@ -284,14 +188,20 @@ function matchesWorkerStart(
 export function exportRunTrajectories(
   store: Store,
   runId: string,
-  options: { eligibleOnly?: boolean } = {},
+  options: { eligibleOnly?: boolean; traces?: ReadonlyMap<string, ParsedTrace> } = {},
 ): ExportedTrajectory[] {
   const run = store.getRun(runId)
   const nodes = new Map(store.listNodes(runId).map((n) => [n.id, n]))
   const root = run.rootNodeId ? nodes.get(run.rootNodeId) : null
   const judged = run.verdict === 'pass' || run.verdict === 'fail'
-  if (judged && root?.feedback !== 'public') rootEvidence(store, runId)
-  if (run.verdict === 'pass' && root?.feedback === 'private') {
+  const independent = root && hasPrivateOracle(root)
+  const rootReceipt =
+    judged && (!root || independent)
+      ? rootEvidence(store, runId).receipt
+      : root?.receiptRef
+        ? store.readJson(root.receiptRef, verifierReceipt)
+        : null
+  if (run.verdict === 'pass' && independent) {
     for (const child of nodes.values()) {
       if (!child.parentId) continue
       if (child.state !== 'passed' || !child.deliveryRef || !child.receiptRef) {
@@ -316,18 +226,19 @@ export function exportRunTrajectories(
   const rows: ExportedTrajectory[] = []
   const attributed = new Set<string>()
 
-  for (const s of sessions.reverse()) {
+  for (const s of [...sessions].reverse()) {
     const node = nodes.get(s.nodeId)
     if (!node) continue
-    const rawTrace = s.traceRef ? store.readBlob(s.traceRef).toString('utf8') : ''
-    const messages = parseDshTrace(rawTrace)
+    const trace =
+      options.traces?.get(s.id) ?? parseTrace(s.traceRef ? store.readBlob(s.traceRef).toString('utf8') : '')
+    const messages = trace.messages
     const start = starts.get(s.id)
     const currentWorker = !s.role.startsWith('worker-') || matchesWorkerStart(start, node, nodes)
     const specAlignment = currentWorker ? classifyAlignment(run.verdict, node) : 'superseded'
     const decision =
-      root?.feedback === 'private' &&
+      independent &&
       currentWorker &&
-      complete(messages) &&
+      trace.validity === 'valid' &&
       run.verdict === 'pass' &&
       s.outcome === 'completed' &&
       node.state === 'passed'
@@ -357,6 +268,8 @@ export function exportRunTrajectories(
       provider: s.provider,
       model: s.model,
       rootVerdict: run.verdict,
+      ...(rootReceipt?.reward !== undefined ? { reward: rootReceipt.reward } : {}),
+      ...(rootReceipt?.metrics !== undefined ? { metrics: rootReceipt.metrics } : {}),
       specAlignment,
       sftEligible,
       tools: JSON.parse(s.toolsJson) as unknown[],
@@ -364,11 +277,6 @@ export function exportRunTrajectories(
     })
   }
   return rows.reverse()
-}
-
-/** Strip DSH's ToolArgsError wrapper so verifier/mutation tool failures parse consistently. */
-export function unwrapToolError(content: unknown): string {
-  return typeof content === 'string' ? content.replace(/^Error: invalid arguments:\s*/, '') : ''
 }
 
 export function writeSftJsonl(

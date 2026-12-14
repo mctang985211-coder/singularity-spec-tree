@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
+import { lstatSync, readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { canonicalize } from 'json-canonicalize'
 
-export { rootEvidence } from '../src/evidence.ts'
+export { failureKind, rootEvidence } from '../src/evidence.ts'
 
 /**
  * Compute deterministic content digest for any JSON-canonicalizable value.
@@ -10,6 +12,22 @@ export { rootEvidence } from '../src/evidence.ts'
  */
 export function fingerprint(value) {
   return `sha256:${createHash('sha256').update(canonicalize(value)).digest('hex')}`
+}
+
+export function executionBackend() {
+  const url = process.env.SINGULARITY_SANDBOX_EXEC_URL
+  return url ? { kind: 'exec-bridge', endpointHash: fingerprint(url) } : { kind: 'bwrap' }
+}
+
+/** @param {string} path @returns {unknown} */
+export function hashTree(path) {
+  const stat = lstatSync(path)
+  if (stat.isDirectory()) {
+    const entries = readdirSync(path).sort().map((name) => [name, hashTree(join(path, name))])
+    return [stat.mode, entries]
+  }
+  if (!stat.isFile()) throw new Error('Unsupported experiment file: ' + path)
+  return [stat.mode, createHash('sha256').update(readFileSync(path)).digest('hex')]
 }
 
 /**
@@ -27,19 +45,4 @@ export function totalUsage(rows) {
     }),
     { requests: 0, knownTokens: 0, unknownRequests: 0, committedTokens: 0 },
   )
-}
-
-/**
- * Classify a run execution error separately from deliberate root-oracle rejection.
- * @param {string | null | undefined} error
- * @param {readonly { status?: number | null; error?: unknown }[]} requests
- * @returns {'budget' | 'verifier-error' | 'provider-quota' | 'transport' | 'execution-error'}
- */
-export function failureKind(error, requests) {
-  const message = error ?? ''
-  if (/budget exhausted|wall.time exceeded/i.test(message)) return 'budget'
-  if (/verifier execution failed/i.test(message)) return 'verifier-error'
-  if (requests.some((r) => r.status === 402)) return 'provider-quota'
-  if (requests.some((r) => !r.status || r.status >= 400 || Boolean(r.error))) return 'transport'
-  return 'execution-error'
 }

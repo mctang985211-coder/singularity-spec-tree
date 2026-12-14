@@ -1,25 +1,63 @@
-import { mkdirSync, mkdtempSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
+import { verificationPassed } from './evidence.ts'
 import type { RuntimeDeps } from './planner.ts'
-import { removeSandboxWorkspace, Sandbox } from './sandbox.ts'
+import { bwrapBackend, commandOutputPreview, removeSandboxWorkspace, type SandboxBackend } from './sandbox.ts'
 import {
-  relPath,
-  verifierSpec,
-  type MountSpec,
-  type TaskNode,
-  type VerifierOrigin,
-  type VerifierReceipt,
-  type VerifierSpec,
+  relPath, verifierSpec,
+  type MountSpec, type TaskNode, type VerifierOrigin, type VerifierReceipt, type VerifierSpec,
 } from './schema.ts'
 import { toErr, type Store } from './store.ts'
 import { materializeUpstreams } from './upstream.ts'
 
 const MAX_LOG_CHARS = 32_768
 export const verifierRejectionExitCode = 10
+
+type HarborMetric = number | boolean | string
+type HarborReward = { reward?: number; metrics?: Record<string, HarborMetric>; error?: string }
+
+function parseRewardTxt(txtPath: string): { reward: number } | { error: string } {
+  const s = readFileSync(txtPath, 'utf8').trim()
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/u.test(s)) return { error: `Invalid Harbor reward.txt: ${JSON.stringify(s)}` }
+  const reward = Number(s)
+  return Number.isFinite(reward) ? { reward } : { error: `Non-finite Harbor reward.txt: ${s}` }
+}
+
+function readHarborReward(dir: string): HarborReward | null {
+  const jsonPath = join(dir, 'reward.json')
+  const txtPath = join(dir, 'reward.txt')
+  const hasJson = existsSync(jsonPath)
+  if (!hasJson && !existsSync(txtPath)) return null
+  if (!hasJson) return parseRewardTxt(txtPath)
+  const rawText = readFileSync(jsonPath, 'utf8').trim()
+  if (!rawText) return { error: 'Harbor reward.json is empty' }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText) as unknown
+  } catch (cause) {
+    return { error: `Invalid Harbor reward.json: ${toErr(cause).message}` }
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { error: 'Harbor reward.json must be a JSON object' }
+  const metrics: Record<string, HarborMetric> = {}
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof v === 'boolean' || typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v))) metrics[k] = v
+    else return { error: `Invalid Harbor reward.json metric "${k}"` }
+  }
+  if (Object.hasOwn(metrics, 'reward')) {
+    return typeof metrics.reward === 'number' ? { reward: metrics.reward, metrics } : { error: 'Harbor reward.json "reward" must be a finite number' }
+  }
+  if (existsSync(txtPath)) {
+    const txt = parseRewardTxt(txtPath)
+    return 'error' in txt ? txt : { reward: txt.reward, metrics }
+  }
+  const vals = Object.values(metrics)
+  if (vals.length === 1 && typeof vals[0] === 'number') return { reward: vals[0], metrics }
+  return { metrics, error: 'Harbor metrics require a numeric reward field or reward.txt' }
+}
 
 export const repairVerifierArgs = z.strictObject({
   edits: z.array(z.strictObject({
@@ -62,8 +100,8 @@ function clip(text: string): string {
   )
 }
 
-export function storeVerifierFiles(store: Store, spec: VerifierSpec): string {
-  return store.putTextFiles('verifier', spec.files, 0o755)
+export function storeVerifierFiles(store: Store, spec: VerifierSpec, maxBytes?: number): string {
+  return store.putTextFiles('verifier', spec.files, 0o755, maxBytes)
 }
 
 export async function runVerifier(p: {
@@ -79,6 +117,7 @@ export async function runVerifier(p: {
   upstreamPlaceholders?: readonly string[]
   inheritedPlaceholders?: readonly string[]
   extraReadonly?: readonly MountSpec[]
+  sandbox?: SandboxBackend
   env?: Readonly<Record<string, string>>
   network?: boolean
   timeoutMs?: number
@@ -86,15 +125,13 @@ export async function runVerifier(p: {
 }): Promise<{ receipt: VerifierReceipt; receiptRef: string }> {
   const scratch = mkdtempSync(join(tmpdir(), 'spec-tree-verify-'))
   try {
-    const workDir = join(scratch, 'work')
-    const verifierDir = join(scratch, 'verifier')
-    const candidateDir = join(scratch, 'candidate')
-    const inputDir = join(scratch, 'input')
-    const interfaceDir = join(scratch, 'interface')
-    const upstreamDir = join(scratch, 'upstream')
-    const inheritedDir = join(scratch, 'inherited')
-    const assembledDir = join(scratch, 'assembled')
-    for (const d of [workDir, verifierDir, candidateDir, inputDir, interfaceDir]) {
+    const workDir = join(scratch, 'work'), verifierDir = join(scratch, 'verifier')
+    const candidateDir = join(scratch, 'candidate'), inputDir = join(scratch, 'input')
+    const interfaceDir = join(scratch, 'interface'), upstreamDir = join(scratch, 'upstream')
+    const inheritedDir = join(scratch, 'inherited'), assembledDir = join(scratch, 'assembled')
+    const isRootOracle = p.origin === 'root-oracle'
+    const logsVerifierDir = isRootOracle ? join(scratch, 'logs-verifier') : null
+    for (const d of [workDir, verifierDir, candidateDir, inputDir, interfaceDir, ...(logsVerifierDir ? [logsVerifierDir] : [])]) {
       mkdirSync(d, { recursive: true })
     }
     p.store.materialize(p.verifierRef, verifierDir)
@@ -103,7 +140,7 @@ export async function runVerifier(p: {
     if (p.interfaceRef) p.store.materialize(p.interfaceRef, interfaceDir)
     materializeUpstreams(p.store, upstreamDir, p.upstreamRefs, p.upstreamPlaceholders)
     materializeUpstreams(p.store, inheritedDir, p.inheritedRefs, p.inheritedPlaceholders)
-    const mountAssembled = p.origin !== 'root-oracle'
+    const mountAssembled = !isRootOracle
     if (mountAssembled) {
       const ref = p.store.composeArtifacts([
         { owner: 'candidate', ref: p.candidateRef },
@@ -112,7 +149,7 @@ export async function runVerifier(p: {
       p.store.materialize(ref, assembledDir)
     }
 
-    const sandbox = new Sandbox({
+    const sandbox = (p.sandbox ?? bwrapBackend).create({
       work: workDir,
       readonly: [
         ...(p.extraReadonly ?? []),
@@ -124,6 +161,7 @@ export async function runVerifier(p: {
         { source: inheritedDir, target: '/inherited' },
         ...(mountAssembled ? [{ source: assembledDir, target: '/assembled' }] : []),
       ],
+      ...(logsVerifierDir ? { writable: [{ source: logsVerifierDir, target: '/logs/verifier' }] } : {}),
       env: p.env,
       network: p.network ?? false,
     })
@@ -133,16 +171,17 @@ export async function runVerifier(p: {
       signal: p.signal,
     })
 
-    const executionError = res.timedOut ? 'timeout'
+    const baseError = res.timedOut ? 'timeout'
       : res.cancelled ? 'cancelled'
       : res.truncated ? 'output limit exceeded'
       : res.code === null ? `terminated (${res.signal ?? 'no exit code'})`
       : res.code !== 0 && res.code !== verifierRejectionExitCode
         ? `unexpected verifier exit ${String(res.code)} (expected 0 or ${String(verifierRejectionExitCode)})`
       : null
-    const passed = res.code === 0 && executionError === null
+    const harbor = logsVerifierDir ? readHarborReward(logsVerifierDir) : null
+    const executionError = baseError ?? harbor?.error
     const receipt: VerifierReceipt = {
-      passed,
+      passed: !executionError && verificationPassed(res.code, harbor?.reward),
       exitCode: res.code,
       timedOut: res.timedOut,
       ...(executionError ? { executionError } : {}),
@@ -154,6 +193,8 @@ export async function runVerifier(p: {
       candidateRef: p.candidateRef,
       ...(p.inheritedRefs && Object.keys(p.inheritedRefs).length ? { inheritedRefs: p.inheritedRefs } : {}),
       ...(p.upstreamRefs && Object.keys(p.upstreamRefs).length ? { upstreamRefs: p.upstreamRefs } : {}),
+      ...(harbor?.reward !== undefined ? { reward: harbor.reward } : {}),
+      ...(harbor?.metrics ? { metrics: harbor.metrics } : {}),
     }
     const receiptRef = p.store.putJson(receipt)
     return { receipt, receiptRef }
@@ -168,14 +209,29 @@ function stubFilePath(rawOut: string, verifierSource = ''): string {
   if (normalizedRaw.endsWith('/')) return `${clean}/__spec_tree_stub__.txt`
   if (basename(clean).includes('.')) return clean
   const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const dirPattern = new RegExp(`/${escaped}/|${escaped}['"]\\s*/|listdir|iterdir|rglob|glob|is_dir|isdir|os\\.walk|(?:test|\\[)\\s+-d\\b`, 'u')
-  const filePattern = new RegExp(`/${escaped}['"]|is_file|isfile|read_text|readFileSync|open\\([^)]*${escaped}|(?:test|\\[)\\s+-f\\b`, 'u')
-  if (dirPattern.test(verifierSource)) return `${clean}/__spec_tree_stub__.txt`
-  if (filePattern.test(verifierSource)) return clean
-  return `${clean}/__spec_tree_stub__.txt`
+  const dirPathPattern = new RegExp(
+    `(?:/|['"])${escaped}/|['"][^'"\\n]*?/${escaped}['"]\\s*\\)?\\s*/|path\\.join\\([^)\\n]*['"]${escaped}['"]\\s*,`,
+    'u',
+  )
+  if (dirPathPattern.test(verifierSource)) return `${clean}/__spec_tree_stub__.txt`
+  const dirOpPattern = new RegExp(
+    `(?:listdir|iterdir|rglob|glob|is_dir|isdir|walk)\\s*\\([^)\\n]*${escaped}|(?:test|\\[)\\s+-d\\s+[^\\n;]*${escaped}|${escaped}[^\\n]*\\.(?:iterdir|rglob|glob|is_dir)\\b`,
+    'u',
+  )
+  if (dirOpPattern.test(verifierSource)) return `${clean}/__spec_tree_stub__.txt`
+  const bindingPattern = new RegExp(`\\b([A-Za-z_][A-Za-z0-9_]*)\\s*=[^\\n]*\\/${escaped}(?:['"\\s)]|$)`, 'gu')
+  for (const match of verifierSource.matchAll(bindingPattern)) {
+    const name = match[1]
+    const varDirPattern = new RegExp(
+      `\\b${name}\\.(?:iterdir|rglob|glob|is_dir)\\b|\\b(?:listdir|isdir|walk)\\s*\\(\\s*${name}\\b|(?:test|\\[)\\s+-d\\s+["']?\\$\\{?${name}\\b|\\b${name}\\s*/\\s*['"]|["']?\\$\\{?${name}\\}?["']?/`,
+      'u',
+    )
+    if (varDirPattern.test(verifierSource)) return `${clean}/__spec_tree_stub__.txt`
+  }
+  return clean
 }
 
-function assertVerifierContract(spec: VerifierSpec): string[] {
+export function assertVerifierContract(spec: VerifierSpec): string[] {
   const declaredFiles = Object.keys(spec.files).map(relPath)
   const executesDeclaredFile = declaredFiles.some((f) => spec.command.includes(`/verifier/${f}`))
   if (!executesDeclaredFile) {
@@ -197,11 +253,13 @@ export async function sanityCheckVerifier(p: {
   upstreamPlaceholders?: readonly string[]
   inheritedPlaceholders?: readonly string[]
   extraReadonly?: readonly MountSpec[]
+  sandbox?: SandboxBackend
   env?: Readonly<Record<string, string>>
+  maxBytes?: number
   signal?: AbortSignal
 }): Promise<{ verifierRef: string }> {
   const declaredFiles = assertVerifierContract(p.spec)
-  const verifierRef = storeVerifierFiles(p.store, p.spec)
+  const verifierRef = storeVerifierFiles(p.store, p.spec, p.maxBytes)
 
   const scratch = mkdtempSync(join(tmpdir(), 'spec-tree-syntax-'))
   try {
@@ -210,31 +268,27 @@ export async function sanityCheckVerifier(p: {
     mkdirSync(workDir, { recursive: true })
     mkdirSync(verifierDir, { recursive: true })
     p.store.materialize(verifierRef, verifierDir)
-    const sandbox = new Sandbox({
+    const sandbox = (p.sandbox ?? bwrapBackend).create({
       work: workDir,
-      readonly: [{ source: verifierDir, target: '/verifier' }],
+      writable: [{ source: verifierDir, target: '/verifier' }],
       env: p.env,
       network: false,
     })
     for (const file of declaredFiles) {
       const f = `/verifier/${file}`
-      let cmd: string[] | null = null
-      if (f.endsWith('.py')) {
-        cmd = [
-          '/runtime/python3',
-          '-c',
-          'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), filename=sys.argv[1])',
-          f,
-        ]
-      } else if (f.endsWith('.mjs') || f.endsWith('.js')) {
-        cmd = ['/runtime/node', '--check', f]
-      } else if (f.endsWith('.sh')) {
-        cmd = ['/bin/bash', '-n', f]
-      }
+      const cmd = f.endsWith('.py')
+        ? ['/runtime/python3', '-m', 'py_compile', f]
+        : f.endsWith('.sh')
+          ? ['/bin/bash', '-n', f]
+          : f.endsWith('.mjs') || f.endsWith('.js')
+            ? ['/runtime/node', '--check', f]
+            : null
       if (!cmd) continue
       const r = await sandbox.run(cmd, { timeoutMs: 15_000, signal: p.signal })
+      p.signal?.throwIfAborted()
       if (r.code !== 0) {
-        throw new Error(`Verifier syntax check failed for ${file}: ${(r.stderr || r.stdout).trim()}`)
+        const diagnostic = (r.stderr || r.stdout).trim()
+        throw new Error(`Verifier syntax check failed for ${file}: ${diagnostic}`)
       }
     }
   } finally {
@@ -258,32 +312,19 @@ export async function sanityCheckVerifier(p: {
 
   for (const mutant of mutants) {
     const { receipt } = await runVerifier({
-      store: p.store,
-      spec: p.spec,
-      verifierRef,
-      origin: 'planner-spec',
+      store: p.store, spec: p.spec, verifierRef, origin: 'planner-spec',
       candidateRef: p.store.putTextFiles('artifact', mutant.files),
-      inputsRef: p.inputsRef,
-      interfaceRef: p.interfaceRef,
-      upstreamPlaceholders: p.upstreamPlaceholders,
-      inheritedPlaceholders: p.inheritedPlaceholders,
-      extraReadonly: p.extraReadonly,
-      env: p.env,
-      network: false,
-      timeoutMs: 20_000,
-      signal: p.signal,
+      inputsRef: p.inputsRef, interfaceRef: p.interfaceRef,
+      upstreamPlaceholders: p.upstreamPlaceholders, inheritedPlaceholders: p.inheritedPlaceholders,
+      extraReadonly: p.extraReadonly, sandbox: p.sandbox, env: p.env, network: false, timeoutMs: 20_000, signal: p.signal,
     })
     p.signal?.throwIfAborted()
     if (receipt.executionError) {
       const detail = (receipt.stderr || receipt.stdout).trim().slice(-400)
-      throw new Error(
-        `Verifier sanity check execution error on ${mutant.name}: ${receipt.executionError}${detail ? `: ${detail}` : ''}`,
-      )
+      throw new Error(`Verifier sanity check execution error on ${mutant.name}: ${receipt.executionError}${detail ? `: ${detail}` : ''}`)
     }
     if (receipt.passed) {
-      throw new Error(
-        `Rubber-stamp verifier rejected (${mutant.name}): exited 0 on invalid candidate. Exit ${String(verifierRejectionExitCode)} when required outputs or behaviors are missing or invalid.`,
-      )
+      throw new Error(`Rubber-stamp verifier rejected (${mutant.name}): exited 0 on invalid candidate. Exit ${String(verifierRejectionExitCode)} when required outputs or behaviors are missing or invalid.`)
     }
   }
   return { verifierRef }
@@ -292,56 +333,70 @@ export async function sanityCheckVerifier(p: {
 export async function admitChildVerifier(
   deps: RuntimeDeps,
   p: {
-    spec: VerifierSpec
-    outputs: readonly string[]
-    inputsRef: string
-    interfaceRef: string | null
-    dependsOn: string[]
-    inheritedPlaceholders: string[]
-    signal: AbortSignal
-    label: string
+    spec: VerifierSpec; outputs: readonly string[]; inputsRef: string; interfaceRef: string | null
+    dependsOn: string[]; inheritedPlaceholders: string[]; signal: AbortSignal; label: string
   },
 ): Promise<string> {
   try {
     const { verifierRef } = await sanityCheckVerifier({
-      store: deps.store,
-      spec: p.spec,
-      outputs: p.outputs,
-      inputsRef: p.inputsRef,
-      interfaceRef: p.interfaceRef,
-      upstreamPlaceholders: p.dependsOn,
-      inheritedPlaceholders: p.inheritedPlaceholders,
-      extraReadonly: deps.config.readonly,
-      env: deps.config.env,
-      signal: p.signal,
+      store: deps.store, spec: p.spec, outputs: p.outputs, inputsRef: p.inputsRef, interfaceRef: p.interfaceRef,
+      upstreamPlaceholders: p.dependsOn, inheritedPlaceholders: p.inheritedPlaceholders,
+      extraReadonly: deps.config.readonly, sandbox: deps.sandbox, env: deps.config.env,
+      maxBytes: deps.config.maxArtifactBytes, signal: p.signal,
     })
     return verifierRef
   } catch (cause) {
+    p.signal.throwIfAborted()
     throw new ToolArgsError([`${p.label}: ${toErr(cause).message}`])
   }
 }
 
+export async function dryRunVerifier(
+  deps: RuntimeDeps,
+  p: {
+    spec: VerifierSpec; candidateFiles: Record<string, string>; inputsRef: string; interfaceRef: string | null
+    dependsOn: readonly string[]; inheritedPlaceholders: readonly string[]; signal: AbortSignal
+  },
+) {
+  p.signal.throwIfAborted()
+  let verifierRef: string
+  let candidateRef: string
+  try {
+    assertVerifierContract(p.spec)
+    verifierRef = storeVerifierFiles(deps.store, p.spec, deps.config.maxArtifactBytes)
+    candidateRef = deps.store.putTextFiles('artifact', p.candidateFiles, 0o644, deps.config.maxArtifactBytes)
+  } catch (cause) {
+    throw new ToolArgsError([toErr(cause).message])
+  }
+  const { receipt } = await runVerifier({
+    store: deps.store, spec: p.spec, verifierRef, origin: 'planner-spec', candidateRef,
+    inputsRef: p.inputsRef, interfaceRef: p.interfaceRef,
+    upstreamPlaceholders: p.dependsOn, inheritedPlaceholders: p.inheritedPlaceholders,
+    extraReadonly: deps.config.readonly, sandbox: deps.sandbox, env: deps.config.env,
+    network: false, timeoutMs: Math.min(20_000, p.spec.timeoutMs), signal: p.signal,
+  })
+  p.signal.throwIfAborted()
+  return {
+    passed: receipt.passed, exitCode: receipt.exitCode, timedOut: receipt.timedOut,
+    executionError: receipt.executionError ?? null,
+    stdout: commandOutputPreview(receipt.stdout), stderr: commandOutputPreview(receipt.stderr), elapsedMs: receipt.elapsedMs,
+  }
+}
+
+export type VerifyDeliveryDeps = Pick<RuntimeDeps, 'store' | 'config'> & { readonly sandbox?: SandboxBackend }
+
 export function verifyDelivery(
-  deps: Pick<RuntimeDeps, 'store' | 'config'>,
+  deps: VerifyDeliveryDeps,
   node: TaskNode,
   candidateRef: string,
   dependencies: { upstreamRefs: Readonly<Record<string, string>>; inheritedRefs: Readonly<Record<string, string>> },
   signal: AbortSignal,
 ) {
   return runVerifier({
-    store: deps.store,
-    spec: node.verifier,
-    verifierRef: node.verifierRef,
-    origin: node.verifierOrigin,
-    candidateRef,
-    inputsRef: node.inputsRef,
-    interfaceRef: node.interfaceRef,
-    upstreamRefs: dependencies.upstreamRefs,
-    inheritedRefs: dependencies.inheritedRefs,
-    extraReadonly: deps.config.readonly,
-    env: deps.config.env,
-    network: false,
-    timeoutMs: deps.config.verifyTimeoutMs,
-    signal,
+    store: deps.store, spec: node.verifier, verifierRef: node.verifierRef, origin: node.verifierOrigin,
+    candidateRef, inputsRef: node.inputsRef, interfaceRef: node.interfaceRef,
+    upstreamRefs: dependencies.upstreamRefs, inheritedRefs: dependencies.inheritedRefs,
+    extraReadonly: deps.config.readonly, sandbox: deps.sandbox, env: deps.config.env,
+    network: false, timeoutMs: deps.config.verifyTimeoutMs, signal,
   })
 }

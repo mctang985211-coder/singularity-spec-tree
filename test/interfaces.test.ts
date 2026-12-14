@@ -115,7 +115,16 @@ void test('recursive partitions freeze incoming interfaces and expose child inte
         }), /read-only file system/i)
         await call('write_file', { path: '/work/group.txt', content: 'group' })
         if (node.revision === 0) {
-          await assert.rejects(() => submitChild(call, 'group.txt', 'Group delivered'), /exit=10/)
+          const rejected = (await submitChild(call, 'group.txt', 'Group delivered')) as {
+            submitted: boolean
+            status: string
+            passed: boolean
+            exitCode: number
+          }
+          assert.equal(rejected.submitted, false)
+          assert.equal(rejected.status, 'verifier-rejected')
+          assert.equal(rejected.passed, false)
+          assert.equal(rejected.exitCode, 10)
           await call('report_spec_conflict', { evidence: 'The verifier expects the obsolete group label.' })
         } else {
           await submitChild(call, 'group.txt', 'Group delivered')

@@ -63,18 +63,33 @@ export type SessionRequest = {
   assignment: string
   tools: ToolDefinition[]
   signal: AbortSignal
+  isComplete?: (phase?: 'stopped') => boolean
   beforeDispose?: () => Promise<void>
   mounts?: SessionStart['mounts']
+  target?: SessionStart['target']
+  parentSessionId?: string
   bindToolCallsUsed?: (reader: () => number) => void
 }
 
 export type SessionRunner = (req: SessionRequest) => Promise<{ trace: Buffer | null }>
 
+export class RoleOutputLimit extends LlmError {
+  constructor() {
+    super('Role output limit exhausted', 'BUDGET')
+  }
+}
+
 export class SessionError extends AggregateError {
   readonly trace: Buffer | null
+  readonly failureCode?: string
   constructor(errors: unknown[], trace: Buffer | null) {
     super(errors, [...new Set(errors.map(String))].join('; '))
     this.trace = trace
+    if (errors.length && errors.every((error) => error instanceof RoleOutputLimit)) {
+      this.failureCode = 'output-limit'
+    } else if (errors.length && errors.every((error) => error instanceof LlmError && error.code === 'BUDGET')) {
+      this.failureCode = 'budget'
+    }
   }
 }
 
@@ -110,7 +125,7 @@ export async function runTrackedSession(
   const assignment = `${request.assignment}${environment}\n\n## Configured limits\n${JSON.stringify(staticLimits)}\n\n${budgetGuidance}`
   const tools = [
     ...request.tools,
-    tool('inspect_budget', 'Read the latest shared run budget, live role tool-call usage, and configured role limits.', z.strictObject({}), inspectBudget, true),
+    tool('inspect_budget', 'Inspect shared requests, token reservations, wall time and this session’s tool-call headroom. Includes the current call. Siblings draw from the same run budget.', z.strictObject({}), inspectBudget, true),
   ]
   const session = {
     id: randomUUID(),
@@ -124,7 +139,13 @@ export async function runTrackedSession(
     tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
     started: Date.now(),
   }
-  startSession(store, { ...session, traceRef: null, outcome: 'running', error: null, ended: null }, request.mounts)
+  startSession(
+    store,
+    { ...session, traceRef: null, outcome: 'running', error: null, ended: null },
+    request.mounts,
+    request.target,
+    request.parentSessionId,
+  )
   try {
     const { trace } = await runner({
       ...request,
@@ -135,15 +156,20 @@ export async function runTrackedSession(
         readToolCallsUsed = reader
       },
     })
+    if (request.isComplete && !request.isComplete('stopped')) {
+      throw new SessionError([new Error(`Role incomplete: ${request.role} ended without a successful completion action`)], trace)
+    }
     store.saveSession({
       ...session, traceRef: trace && store.putBlob(trace),
       outcome: 'completed', error: null, ended: Date.now(),
     })
+    return { sessionId: session.id }
   } catch (cause) {
     const trace = cause instanceof SessionError ? cause.trace : null
     store.saveSession({
       ...session, traceRef: trace && store.putBlob(trace),
       outcome: 'failed', error: String(cause), ended: Date.now(),
+      failureCode: cause instanceof SessionError ? cause.failureCode : undefined,
     })
     throw cause
   }
@@ -177,6 +203,7 @@ export function createDshRunner(ctx: Context, transport: Transport): SessionRunn
     }
     transport.owners.set(req.sessionId, owner)
     const signal = AbortSignal.any([req.signal, abort.signal])
+    const admitted = new Set<symbol>()
     const errors: unknown[] = []
     let handle: AgentHandle | undefined
     let trace: Buffer | null = null
@@ -215,13 +242,12 @@ export function createDshRunner(ctx: Context, transport: Transport): SessionRunn
           base.on('session/event', (session, ev) => {
             if (session.id !== agent.session.id || ev.type !== 'turn/end') return
             if (ev.data.reason.kind === 'max-tokens') {
-              errors.push(new LlmError('Role output limit exhausted', 'BUDGET'))
+              errors.push(new RoleOutputLimit())
             }
             if (ev.data.reason.kind === 'error') {
               errors.push(new LlmError(ev.data.reason.error.message, ev.data.reason.error.code))
             }
           })
-          const admitted = new Set<symbol>()
           req.bindToolCallsUsed?.(() => admitted.size)
           base.tools.guard((exec) => {
             if (admitted.has(exec.token)) return
@@ -244,6 +270,19 @@ export function createDshRunner(ctx: Context, transport: Transport): SessionRunn
       )
       await handle.agent.whenIdle()
       signal.throwIfAborted()
+      // A normal text stop can leave the contract open. Continue once in the same
+      // session, with the original deadline, trace, role limits and shared budget.
+      if (req.isComplete && !req.isComplete() && !errors.length && admitted.size < req.model.toolCalls) {
+        const finish = req.tools.map((t) => t.name).filter((name) =>
+          name.startsWith('commit_') || ['submit', 'report_spec_conflict', 'request_split', 'reopen_upstream', 'reopen_child'].includes(name),
+        )
+        handle.agent.followup(createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: `The role is still open. Use the existing work and latest tool result. Finish using one of: ${finish.join(', ')}. Correct failed arguments or escalate a demonstrated conflict through an available tool.` }],
+        }))
+        await handle.agent.whenIdle()
+        signal.throwIfAborted()
+      }
     } catch (error) {
       errors.push(error)
     } finally {

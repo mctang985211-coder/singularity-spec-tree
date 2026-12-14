@@ -11,6 +11,7 @@ import { tool } from './llm.ts'
 export type SandboxPolicy = {
   work: string
   readonly?: readonly { source: string; target: string }[]
+  writable?: readonly { source: string; target: string }[]
   env?: Readonly<Record<string, string>>
   network?: boolean
   temporaryDirectory?: string
@@ -43,6 +44,18 @@ export type FileResult =
   | { entries: { name: string; kind: string }[] }
   | { text: string; startLine: number; endLine: number; totalLines: number; truncated: boolean }
   | { writtenBytes: number }
+
+export interface SandboxInstance {
+  readonly policy: SandboxPolicy
+  run(command: readonly string[], options?: RunOptions): Promise<RunResult>
+  file(request: FileRequest, signal?: AbortSignal): Promise<FileResult>
+  assertIdle(): void
+  drain(): Promise<void>
+}
+
+export interface SandboxBackend {
+  create(policy: SandboxPolicy): SandboxInstance
+}
 
 type SandboxProcess = {
   readonly pid: number | undefined
@@ -95,7 +108,7 @@ function pythonMountArgs(bin: string): string[] {
   return args
 }
 
-export class Sandbox {
+export class Sandbox implements SandboxInstance {
   readonly policy: SandboxPolicy
   private readonly active = new Set<SandboxProcess>()
 
@@ -133,6 +146,9 @@ export class Sandbox {
     }
     for (const { source, target } of p.readonly ?? []) {
       args.push('--ro-bind', source, target)
+    }
+    for (const { source, target } of p.writable ?? []) {
+      args.push('--bind', source, target)
     }
     if (p.network) {
       for (const path of ['/etc/resolv.conf', '/etc/hosts', '/etc/ssl/certs']) {
@@ -297,14 +313,18 @@ export class Sandbox {
   }
 }
 
-const FILE_DESCS: Record<keyof typeof fileSchemas, string> = {
-  read_file: 'Read text with optional line bounds; maxBytes defaults to 32768 and cannot exceed 65536. Inspect truncated and endLine before assuming the file is complete. Use run_command to query large generated files or logs instead of returning them whole.',
-  write_file: 'Create or overwrite a text file inside /work.',
-  edit_file: 'Replace an exact unique text span in a file inside /work.',
-  list_dir: 'List entries in a sandbox directory.',
+export const bwrapBackend: SandboxBackend = {
+  create: (policy) => new Sandbox(policy),
 }
 
-export function sandboxFileTools(sandbox: Sandbox) {
+const FILE_DESCS: Record<keyof typeof fileSchemas, string> = {
+  read_file: 'Read text by 1-based inclusive lines. Check truncated and endLine before continuing. maxBytes defaults to 32768, maximum 65536. Query large logs with run_command.',
+  write_file: 'Write a complete UTF-8 file under /work. Creates parent directories and overwrites by default. Use overwrite=false for create-only.',
+  edit_file: 'Replace one literal oldText occurrence in a /work file. Match whitespace exactly. Include nearby lines if the span repeats. Use empty newText to delete it.',
+  list_dir: 'List direct entries in a sandbox directory. Open known paths from the assignment directly.',
+}
+
+export function sandboxFileTools(sandbox: SandboxInstance) {
   return Object.entries(fileSchemas).map(([op, schema]) =>
     tool(op, FILE_DESCS[op as keyof typeof fileSchemas], schema, async (args, exec) => {
       return await sandbox.file({ operation: op, ...args } as FileRequest, exec.signal)
@@ -323,23 +343,25 @@ export function commandOutputPreview(output: string): string {
   return `${output.slice(0, half)}\n[omitted ${String(output.length - 2 * half)} characters]\n${output.slice(-half)}`
 }
 
-export function sandboxCommandTool(sandbox: Sandbox, maxTimeoutMs: number) {
+export function sandboxCommandTool(sandbox: SandboxInstance, maxTimeoutMs: number) {
   return tool(
     'run_command',
-    `Execute argv directly, without shell parsing, with /work as the working directory and a maximum timeout of ${String(maxTimeoutMs)} ms. Each argv element must be a separate valid JSON string (escape quotes cleanly; never nest unescaped quotes inside regex arguments). For shell syntax such as &&, pipes, redirections or variable assignments, explicitly use ["/bin/sh", "-c", "script"]. For a command with environment assignments use ["env", "KEY=value", "command", ...]. Commands share files in /work and /tmp. Stdout and stderr may be previewed. Redirect verbose logs to /work and read the relevant ranges. Inspect timedOut, truncated, and signal before treating an incomplete command as a test verdict.`,
+    `Execute argv in /work with a maximum timeout of ${String(maxTimeoutMs)} ms. Pass one JSON string per argument. Use ["/bin/sh", "-c", "script"] for shell syntax or ["env", "KEY=value", "command"] for environment settings. Files persist in /work. Keep logs and files needed across calls there. Check exitCode, timedOut, truncated and signal before interpreting test results.`,
     RunCommandArgs,
     async (args, exec) => {
       const r = await sandbox.run(args.argv, {
         timeoutMs: Math.min(args.timeoutMs ?? maxTimeoutMs, maxTimeoutMs),
         signal: exec.signal,
       })
+      const stdout = commandOutputPreview(r.stdout)
+      const stderr = commandOutputPreview(r.stderr)
       return {
         exitCode: r.code,
         timedOut: r.timedOut,
-        truncated: r.truncated,
+        truncated: r.truncated || stdout !== r.stdout || stderr !== r.stderr,
         signal: r.signal,
-        stdout: commandOutputPreview(r.stdout),
-        stderr: commandOutputPreview(r.stderr),
+        stdout,
+        stderr,
         elapsedMs: Math.round(r.elapsedMs),
       }
     },

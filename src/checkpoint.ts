@@ -1,6 +1,7 @@
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { RunConfig } from './schema.ts'
 import type { Store } from './store.ts'
+import { parseTrace } from './trace.ts'
 
 type BudgetScope = { runId: string; config: Pick<RunConfig, 'budget'>; runStarted: number }
 
@@ -48,6 +49,19 @@ export function releaseRun(store: Store, runId: string): void {
   store.db.prepare('UPDATE run_owners SET pid=NULL WHERE runId=? AND pid=?').run(runId, process.pid)
 }
 
+// Pre-counter checkpoints may already include multiple private rejections.
+function historicalRejections(store: Store, runId: string, rootId: string) {
+  let count = 0
+  for (const session of store.listSessions(runId)) {
+    if (session.nodeId !== rootId || !session.role.startsWith('worker-') || !session.traceRef) continue
+    const trace = parseTrace(store.readBlob(session.traceRef).toString('utf8'))
+    for (const res of trace.toolResults.values()) {
+      if (res.submitOutcome?.status === 'private-rejected') count++
+    }
+  }
+  return count
+}
+
 export function reconcileInterruptedRun(store: Store, runId: string): string {
   return store.transact(() => {
     const run = store.getRun(runId)
@@ -71,6 +85,9 @@ export function reconcileInterruptedRun(store: Store, runId: string): string {
 
     for (const node of store.listNodes(runId)) {
       if (node.state !== 'expanding' && node.state !== 'executing' && node.state !== 'failed') continue
+      if (node.id === run.rootNodeId && node.feedback === 'private' && node.privateRejections === undefined) {
+        node.privateRejections = historicalRejections(store, runId, node.id)
+      }
       node.state = node.kind ? 'expanded' : 'pending'
       if (node.id !== run.rootNodeId || !node.deliveryRef) {
         node.deliveryRef = null

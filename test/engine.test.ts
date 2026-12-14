@@ -4,13 +4,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { buildAtifTrajectory } from '../scripts/export-atif.mjs'
 import { SpecTreeEngine } from '../src/engine.ts'
 import { rootEvidence } from '../src/evidence.ts'
 import { exportRunTrajectories, writeSftJsonl } from '../src/export.ts'
-import type { SessionRequest, SessionRunner } from '../src/llm.ts'
+import { RoleOutputLimit, SessionError, type SessionRequest, type SessionRunner } from '../src/llm.ts'
+import { recoverStagedPartition } from '../src/partition.ts'
+import { sessionStarts } from '../src/provenance.ts'
 import { buildFailureDigest, compareMethodRuns, proposeMethod } from '../src/rsi.ts'
-import { verifierReceipt, type MethodBundle, type RunConfig } from '../src/schema.ts'
+import { partitionDraft, verifierReceipt, type MethodBundle, type RunConfig } from '../src/schema.ts'
 import { Store } from '../src/store.ts'
+import { readRunTraces } from '../src/trace.ts'
 import { submitChild } from './submit.ts'
 
 const TEST_CONFIG: RunConfig = {
@@ -491,6 +495,7 @@ void test('4. ADaPT request_split dynamically deepens an optimistic leaf using d
         } else {
           assert.match(req.assignment, /two independent keys a and b/)
           assert.equal(req.tools.some((t) => t.name === 'commit_leaf'), false, 'forced partition hides commit_leaf')
+          assert.doesNotMatch(req.prompt, /commit_leaf/)
           await call('commit_partition', {
             rationale: 'Deepen into sub-a and sub-b based on discoveredFacts',
             interfaces: {},
@@ -689,11 +694,17 @@ void test('6. Anti-verifier-hacking SFT gate flags false-positive children and m
         assert.match(digest.text, /"passedDescendantsOnRootFailure": 2/)
         assert.doesNotMatch(digest.text, /PRIVATE_ORACLE_SAMPLE/)
         assert.match(digest.text, /PUBLIC_CHILD_EVIDENCE/)
+        await call('write_file', { path: '/work/candidate/scratch.py', content: 'print(1)' })
+        await assert.rejects(() => call('submit', { summary: 'invalid' }), /METHOD.md only/)
+        assert.equal(req.isComplete?.(), false)
+        await call('run_command', { argv: ['/bin/mv', '/work/candidate/scratch.py', '/work/scratch.py'] })
         await call('write_file', {
           path: '/work/candidate/METHOD.md',
           content: '# Planner Method\nAlways verify exact numerical invariants against /input.\n',
         })
         await call('submit', { summary: 'Added numerical invariant checklist to Planner Method.' })
+        assert.equal(req.isComplete(), true)
+        await call('write_file', { path: '/work/candidate/METHOD.md', content: 'late edit' })
         return
       }
       const node = store.getNode(req.nodeId)
@@ -1335,13 +1346,23 @@ void test('13. Near-miss mutation acceptance triggers spec_conflict and dual-rep
         if (node.revision === 0) {
           await call('write_file', { path: '/work/out.txt', content: '42\n' })
           await call('write_file', { path: '/work/near-miss', content: '7\n' })
-          await assert.rejects(
-            call('submit', {
-              handoffNote: 'calc=42',
-              mutation: { path: 'out.txt', replacement: 'near-miss', violation: 'Returns 7 instead of 42' },
-            }),
-            /Verifier accepted the mutation/,
-          )
+          const mutRes = (await call('submit', {
+            handoffNote: 'calc=42',
+            mutation: { path: 'out.txt', replacement: 'near-miss', violation: 'Returns 7 instead of 42' },
+          })) as {
+            submitted: boolean
+            status: string
+            passed: boolean
+            nextAction?: string
+            mutation: { status: string; accepted: boolean; path: string }
+          }
+          assert.equal(mutRes.submitted, false)
+          assert.equal(mutRes.status, 'mutation-accepted')
+          assert.equal(mutRes.passed, false)
+          assert.equal(mutRes.nextAction, 'report_spec_conflict')
+          assert.equal(mutRes.mutation.status, 'accepted')
+          assert.equal(mutRes.mutation.accepted, true)
+          assert.equal(mutRes.mutation.path, 'out.txt')
           await call('report_spec_conflict', {
             evidence: 'Verifier checks only v > 0 and accepted near-miss value 7.',
             suggestedFix: 'Assert v == 42.',
@@ -1390,11 +1411,13 @@ void test('14. Bounded private root feedback allows in-session recovery and stop
       assert.equal(first.submitted, false)
       assert.equal(first.passed, false)
       assert.equal(first.attemptsRemaining, 1)
+      assert.equal(req.isComplete?.(), false)
       assert.doesNotMatch(JSON.stringify(first), /PRIVATE_STDOUT_SECRET|PRIVATE_STDERR_SECRET/)
       await call('write_file', { path: '/work/a.txt', content: 'good' })
       const second = await call('submit', { handoffNote: 'attempt 2' }) as Record<string, unknown>
       assert.equal(second.submitted, true)
       assert.equal(second.passed, true)
+      assert.equal(req.isComplete(), true)
     })
     const recovered = await new SpecTreeEngine({ store, runner: recoverRunner, config, method: EMPTY_METHOD }).run({
       name: 'private-recover', goal: 'write good', outputs: ['a.txt'],
@@ -1431,6 +1454,24 @@ void test('14. Bounded private root feedback allows in-session recovery and stop
       inputsRef: store.putTextFiles('artifact', {}), rootFeedback: 'private', rootVerifier: privateOracle,
     })
     assert.equal(exhausted.verdict, 'fail')
+
+    const remaining: number[] = []
+    const interrupted = new SpecTreeEngine({
+      store, config, method: EMPTY_METHOD,
+      runner: makeMockRunner(async (_req, call) => {
+        await call('write_file', { path: '/work/a.txt', content: 'bad' })
+        const reply = await call('submit', { handoffNote: 'attempt' }) as { attemptsRemaining: number }
+        remaining.push(reply.attemptsRemaining)
+        if (remaining.length === 1) throw new Error('interrupted after first rejection')
+      }),
+    })
+    const failed = await interrupted.run({
+      name: 'private-resume', goal: 'write good', outputs: ['a.txt'],
+      inputsRef: store.putTextFiles('artifact', {}), rootFeedback: 'private', rootVerifier: privateOracle,
+    })
+    assert.equal(failed.verdict, 'error')
+    assert.equal((await interrupted.resume(failed.runId)).verdict, 'fail')
+    assert.deepEqual(remaining, [1, 0])
   } finally {
     store.close()
     cleanup()
@@ -1723,4 +1764,857 @@ void test('19. spec_conflict replay rejects no-op repairs with identical failure
     store.close()
     cleanup()
   }
+})
+
+void test('20. Partition and split admission protect the remaining requests and the current Worker draft', async (t) => {
+  const { store, cleanup } = makeTempStore()
+  t.after(() => { store.close(); cleanup() })
+  const config = { ...TEST_CONFIG, maxDepth: 1, budget: { ...TEST_CONFIG.budget, requests: 5 } }
+  const runner = makeMockRunner(async (req, call) => {
+    if (req.role === 'planner-expand') {
+      assert.match(req.assignment, /"minimumRequestsForTwoChildren":5/)
+      await assert.rejects(() => call('commit_partition', {
+        rationale: 'Independent outputs',
+        children: ['a', 'b', 'c'].map((key) => ({ key, goal: 'Compute ' + key, outputs: [key] })),
+      }), /at least 7 more requests/)
+      await call('commit_leaf', { rationale: 'Budget covers one implementation' })
+      return
+    }
+    assert.equal(req.role, 'worker-leaf')
+    await call('write_file', { path: '/work/output', content: '42' })
+    await assert.rejects(() => call('request_split', {
+      diagnostic: 'Two separable computations', discoveredFacts: 'Their results can be combined',
+    }), /at least 6 more requests/)
+    assert.equal(req.isComplete?.(), false)
+    await call('submit', { handoffNote: 'Kept draft' })
+  })
+  const result = await new SpecTreeEngine({ store, runner, config, method: EMPTY_METHOD }).run({
+    name: 'tight', goal: 'compute', outputs: ['output'], rootFeedback: 'private',
+    inputsRef: store.putTextFiles('artifact', {}), rootVerifier: exactTextVerifier('output', '42'),
+  })
+  assert.equal(result.verdict, 'pass', result.error ?? undefined)
+  assert.equal(result.nodes.length, 1)
+})
+
+void test('21. A truncated verifier author leaves a recoverable direct task with no false partition credit', async (t) => {
+  const { store, cleanup } = makeTempStore()
+  t.after(() => { store.close(); cleanup() })
+  const runner = makeMockRunner(async (req, call) => {
+    if (req.role === 'planner-expand') {
+      await call('commit_partition', {
+        rationale: 'Separate contracts',
+        interfaces: { 'abi.txt': 'unactivated' },
+        children: ['a', 'b'].map((key) => ({ key, goal: 'Produce ' + key, outputs: [key] })),
+      })
+      return
+    }
+    if (req.role === 'planner-verifier') {
+      if (childKeyFromAssignment(req.assignment) === 'b') throw new SessionError([new RoleOutputLimit()], null)
+      await call('commit_verifier', exactTextVerifier('a', '42'))
+      return
+    }
+    assert.equal(req.role, 'worker-leaf')
+    assert.equal(req.tools.some((tool) => tool.name === 'request_split'), false)
+    assert.doesNotMatch(req.prompt, /report_spec_conflict|request_split|reopen_child|reopen_upstream|run_verifier/)
+    assert.doesNotMatch(req.assignment, /abi.txt/)
+    await call('write_file', { path: '/work/total', content: '84' })
+    await call('submit', { handoffNote: 'Direct solution' })
+  })
+  const result = await new SpecTreeEngine({
+    store, runner, config: { ...TEST_CONFIG, concurrency: 1 }, method: EMPTY_METHOD,
+  }).run({
+    name: 'author-limit', goal: 'Produce total', outputs: ['total'], rootFeedback: 'private',
+    inputsRef: store.putTextFiles('artifact', {}), rootVerifier: exactTextVerifier('total', '84'),
+  })
+  assert.equal(result.verdict, 'pass', result.error ?? undefined)
+  assert.equal(result.nodes.length, 1)
+  const trajectory = buildAtifTrajectory(store, result.runId)
+  assert.equal(trajectory.extra?.unlinked_subagents, undefined)
+  const author = trajectory.subagent_trajectories?.find((s) => s.agent.extra?.role === 'planner-verifier')
+  assert.equal((author?.extra?.spec_tree as { verifierChildKey?: string } | undefined)?.verifierChildKey, 'a')
+  assert.deepEqual(buildFailureDigest(store, result.runId).nodes[0].stagedPartition, {
+    outcome: 'verifier-output-limit', children: ['a', 'b'], admitted: ['a'],
+  })
+  assert.deepEqual(exportRunTrajectories(store, result.runId, { eligibleOnly: true }).map((s) => s.role), ['worker-leaf'])
+  const root = store.getNode(result.rootNodeId)
+  assert.ok(root.partitionFallback)
+  const draft = store.readJson(root.partitionFallback.draftRef, partitionDraft)
+  const failed = store.listSessions(result.runId).find((s) => s.outcome === 'failed')
+  assert.equal(failed?.failureCode, 'output-limit')
+  store.db.prepare("UPDATE sessions SET error='translated diagnostic' WHERE id=?").run(failed.id)
+  root.kind = null
+  root.partitionDraft = draft
+  delete root.partitionFallback
+  assert.equal(recoverStagedPartition(store, TEST_CONFIG, root), true)
+  assert.equal(store.getNode(root.id).partitionFallback?.reason, 'verifier-output-limit')
+})
+
+void test('22. planner-verifier test_verifier dry-runs ephemeral witnesses without persisting candidateFiles', async (t) => {
+  const { store, cleanup } = makeTempStore()
+  t.after(() => { store.close(); cleanup() })
+  let sawTestVerifier = false
+  const runner = makeMockRunner(async (req, call) => {
+    const node = store.getNode(req.nodeId)
+    if (req.role === 'planner-expand' && node.key === 'root') {
+      await call('commit_partition', {
+        rationale: 'Two independent parts',
+        children: [
+          { key: 'alpha', goal: 'Write 42 to alpha.txt', outputs: ['alpha.txt'], dependsOn: [] },
+          { key: 'beta', goal: 'Write ok to beta.txt', outputs: ['beta.txt'], dependsOn: [] },
+        ],
+      })
+      return
+    }
+    if (req.role === 'planner-verifier') {
+      const key = childKeyFromAssignment(req.assignment)
+      if (key === 'alpha') {
+        const spec = exactTextVerifier('alpha.txt', '42')
+        await assert.rejects(
+          call('test_verifier', {
+            verifier: { command: ['/runtime/python3', '-c', 'print(1)'], files: { 'v.py': 'print("/candidate")' }, timeoutMs: 5000 },
+            candidateFiles: {},
+          }),
+          /must execute a declared script file under \/verifier\//,
+        )
+        const toyPass = (await call('test_verifier', {
+          verifier: spec,
+          candidateFiles: { 'alpha.txt': '42\n' },
+        })) as { passed: boolean; exitCode: number; executionError: string | null }
+        assert.equal(toyPass.passed, true)
+        assert.equal(toyPass.exitCode, 0)
+        assert.equal(toyPass.executionError, null)
+        assert.equal(req.isComplete?.(), false, 'test_verifier must not commit or conclude the turn')
+
+        const badStub = (await call('test_verifier', {
+          verifier: spec,
+          candidateFiles: { 'alpha.txt': '99\n' },
+        })) as { passed: boolean; exitCode: number; executionError: string | null }
+        assert.equal(badStub.passed, false)
+        assert.equal(badStub.exitCode, 10)
+        assert.equal(badStub.executionError, null)
+        sawTestVerifier = true
+        await call('commit_verifier', spec)
+      } else {
+        await call('commit_verifier', exactTextVerifier('beta.txt', 'ok'))
+      }
+      return
+    }
+    if (req.role === 'planner-expand') {
+      await call('commit_leaf', { rationale: 'leaf' })
+      return
+    }
+    if (req.role === 'worker-leaf') {
+      if (node.key === 'alpha') {
+        // Ephemeral witness must NOT be persisted in /verifier or /work.
+        const workListing = (await call('list_dir', { path: '/work' })) as { entries: { name: string }[] }
+        assert.deepEqual(workListing.entries, [])
+        const verifierListing = (await call('list_dir', { path: '/verifier' })) as { entries: { name: string }[] }
+        assert.deepEqual(verifierListing.entries.map((e) => e.name), ['verify.py'])
+        await call('write_file', { path: '/work/alpha.txt', content: '42\n' })
+        await submitChild(call, 'alpha.txt', 'alpha delivered')
+      } else {
+        await call('write_file', { path: '/work/beta.txt', content: 'ok\n' })
+        await submitChild(call, 'beta.txt', 'beta delivered')
+      }
+      return
+    }
+    const a = ((await call('read_file', { path: '/children/alpha/alpha.txt' })) as { text: string }).text.trim()
+    const b = ((await call('read_file', { path: '/children/beta/beta.txt' })) as { text: string }).text.trim()
+    await call('write_file', { path: '/work/final.txt', content: `${a}:${b}\n` })
+    await call('submit', { handoffNote: 'combined' })
+  })
+  const res = await new SpecTreeEngine({ store, runner, config: TEST_CONFIG, method: EMPTY_METHOD }).run({
+    name: 'test-verifier-tool',
+    goal: 'Produce 42:ok',
+    outputs: ['final.txt'],
+    inputsRef: store.putTextFiles('artifact', {}),
+    rootFeedback: 'private',
+    rootVerifier: exactTextVerifier('final.txt', '42:ok'),
+  })
+  assert.equal(res.verdict, 'pass', res.error ?? undefined)
+  assert.equal(sawTestVerifier, true)
+  const alpha = res.nodes.find((n) => n.key === 'alpha')
+  assert.deepEqual(Object.keys(alpha?.verifier.files ?? {}), ['verify.py'])
+})
+
+void test('23. Selective dependency-closure abort keeps unrelated slow sibling running on reopen_upstream', { timeout: 15_000 }, async (t) => {
+  const { store, cleanup } = makeTempStore()
+  t.after(() => { store.close(); cleanup() })
+  let cRuns = 0
+  let dRuns = 0
+  let dAborted = false
+  let cAborted = false
+  const cStarted = Promise.withResolvers<undefined>()
+  const dStarted = Promise.withResolvers<undefined>()
+  const bReopened = Promise.withResolvers<undefined>()
+
+  const runner = makeMockRunner(async (req, call) => {
+    const node = store.getNode(req.nodeId)
+    if (req.role === 'planner-expand' && node.key === 'root') {
+      await call('commit_partition', {
+        rationale: 'a -> b and a -> d; independent slow c',
+        children: [
+          { key: 'a', goal: 'Write a.txt', outputs: ['a.txt'], dependsOn: [] },
+          { key: 'b', goal: 'Consume a into b.txt', outputs: ['b.txt'], dependsOn: ['a'] },
+          { key: 'd', goal: 'Also consume a into d.txt', outputs: ['d.txt'], dependsOn: ['a'] },
+          { key: 'c', goal: 'Independent slow c.txt', outputs: ['c.txt'], dependsOn: [] },
+        ],
+      })
+      return
+    }
+    if (req.role === 'planner-verifier') {
+      const key = childKeyFromAssignment(req.assignment)
+      if (key === 'a') {
+        await call('commit_verifier', pyVerifier(
+          'import pathlib, sys\np = pathlib.Path("/candidate/a.txt")\nif not p.is_file() or not p.read_text().strip().startswith("v"): sys.exit(10)\n',
+        ))
+      } else {
+        await call('commit_verifier', exactTextVerifier(`${key}.txt`, key === 'c' ? 'C' : `${key}-v2`))
+      }
+      return
+    }
+    if (req.role === 'planner-repair') {
+      await call('commit_repair', {
+        edits: [{ path: 'verify.py', oldText: '.startswith("v")', newText: ' == "v2"' }],
+      })
+      return
+    }
+    if (req.role === 'worker-leaf') {
+      if (node.key === 'a') {
+        await call('write_file', { path: '/work/a.txt', content: node.revision === 0 ? 'v1' : 'v2' })
+        await submitChild(call, 'a.txt', `a rev ${String(node.revision)}`, 'bad')
+      } else if (node.key === 'c') {
+        cRuns++
+        cStarted.resolve(undefined)
+        await bReopened.promise
+        // Give any abort propagation a tick to settle before checking c's signal.
+        await new Promise((r) => setTimeout(r, 40))
+        cAborted = req.signal.aborted
+        req.signal.throwIfAborted()
+        await call('write_file', { path: '/work/c.txt', content: 'C' })
+        await submitChild(call, 'c.txt', 'c ok', 'bad')
+      } else if (node.key === 'd') {
+        dRuns++
+        if (dRuns === 1) {
+          dStarted.resolve(undefined)
+          await new Promise<void>((_, reject) => {
+            if (req.signal.aborted) {
+              dAborted = true
+              reject(new Error('d aborted'))
+              return
+            }
+            req.signal.addEventListener('abort', () => {
+              dAborted = true
+              reject(new Error('d aborted'))
+            }, { once: true })
+          })
+        }
+        await call('write_file', { path: '/work/d.txt', content: 'd-v2' })
+        await submitChild(call, 'd.txt', 'd ok', 'bad')
+      } else if (node.key === 'b') {
+        const aVal = ((await call('read_file', { path: '/upstream/a/a.txt' })) as { text: string }).text.trim()
+        if (aVal !== 'v2') {
+          await cStarted.promise
+          await dStarted.promise
+          await call('reopen_upstream', { upstreamKey: 'a', evidence: 'Need v2, got v1' })
+          bReopened.resolve(undefined)
+          return
+        }
+        await call('write_file', { path: '/work/b.txt', content: 'b-v2' })
+        await submitChild(call, 'b.txt', 'b ok', 'bad')
+      }
+      return
+    }
+    await call('write_file', { path: '/work/final.txt', content: 'ok' })
+    await call('submit', { handoffNote: 'done' })
+  })
+
+  const res = await new SpecTreeEngine({
+    store,
+    runner,
+    config: { ...TEST_CONFIG, maxDepth: 1, concurrency: 4 },
+    method: EMPTY_METHOD,
+  }).run({
+    name: 'selective-abort',
+    goal: 'Deliver ok',
+    outputs: ['final.txt'],
+    inputsRef: store.putTextFiles('artifact', {}),
+    rootFeedback: 'private',
+    rootVerifier: exactTextVerifier('final.txt', 'ok'),
+  })
+  assert.equal(res.verdict, 'pass', res.error ?? undefined)
+  assert.equal(cAborted, false, 'unrelated slow sibling c must NOT be aborted')
+  assert.equal(cRuns, 1, 'unrelated sibling c must NOT be re-run after reopen_upstream')
+  assert.equal(dAborted, true, 'dependent sibling d in dependency closure MUST be aborted')
+  assert.equal(dRuns, 2, 'dependent sibling d must re-run after upstream a is repaired')
+})
+
+void test('24. Public submit returns structured outcomes across rejection, error, mutation-accepted, mutation-error, and pass', async (t) => {
+  const { store, cleanup } = makeTempStore()
+  t.after(() => { store.close(); cleanup() })
+
+  const runScenario = async (maxRevisions: number) => {
+    const runner = makeMockRunner(async (req, call) => {
+      const node = store.getNode(req.nodeId)
+      if (req.role === 'planner-expand' && node.key === 'root') {
+        await call('commit_partition', {
+          rationale: 'Two children',
+          children: [
+            { key: 'calc', goal: 'Write 42 to out.txt', outputs: ['out.txt'], dependsOn: [] },
+            { key: 'tag', goal: 'Write ok to tag.txt', outputs: ['tag.txt'], dependsOn: [] },
+          ],
+        })
+        return
+      }
+      if (req.role === 'planner-verifier') {
+        const key = childKeyFromAssignment(req.assignment)
+        if (key === 'calc') {
+          await call('commit_verifier', pyVerifier([
+            'import pathlib, sys',
+            'p = pathlib.Path("/candidate/out.txt")',
+            'if not p.is_file(): sys.exit(10)',
+            'txt = p.read_text().strip()',
+            'if txt == "CRASH": raise RuntimeError("boom")',
+            'if txt in ("42", "WEAK_OK"): sys.exit(0)',
+            'sys.exit(10)',
+          ].join('\n')))
+        } else {
+          await call('commit_verifier', exactTextVerifier('tag.txt', 'ok'))
+        }
+        return
+      }
+      if (req.role === 'worker-leaf' && node.key === 'calc') {
+        // 1. Verifier rejection (exit 10)
+        await call('write_file', { path: '/work/out.txt', content: 'WRONG' })
+        await call('write_file', { path: '/work/near-miss', content: 'BAD' })
+        const rej = (await call('submit', {
+          handoffNote: 'bad',
+          mutation: { path: 'out.txt', replacement: 'near-miss', violation: 'wrong' },
+        })) as Record<string, unknown>
+        assert.equal(rej.submitted, false)
+        assert.equal(rej.status, 'verifier-rejected')
+        assert.equal(rej.passed, false)
+        assert.equal(rej.exitCode, 10)
+        assert.equal(req.isComplete?.(), false)
+
+        // 2. Verifier execution error (exit 1)
+        await call('write_file', { path: '/work/out.txt', content: 'CRASH' })
+        const verErr = (await call('submit', {
+          handoffNote: 'crash',
+          mutation: { path: 'out.txt', replacement: 'near-miss', violation: 'wrong' },
+        })) as Record<string, unknown>
+        assert.equal(verErr.submitted, false)
+        assert.equal(verErr.status, 'verifier-error')
+        assert.equal(verErr.passed, false)
+        assert.ok(verErr.executionError)
+
+        // 3. Mutation verifier execution error (candidate passes, mutant crashes verifier)
+        await call('write_file', { path: '/work/out.txt', content: '42' })
+        await call('write_file', { path: '/work/crash-mut', content: 'CRASH' })
+        const mutErr = (await call('submit', {
+          handoffNote: 'mut crash',
+          mutation: { path: 'out.txt', replacement: 'crash-mut', violation: 'triggers crash' },
+        })) as { submitted: boolean; status: string; mutation: { status: string; executionError: string } }
+        assert.equal(mutErr.submitted, false)
+        assert.equal(mutErr.status, 'mutation-error')
+        assert.equal(mutErr.mutation.status, 'error')
+        assert.match(mutErr.mutation.executionError, /unexpected verifier exit 1/)
+
+        // 4. Mutation accepted (with vs without repairs remaining)
+        await call('write_file', { path: '/work/weak-mut', content: 'WEAK_OK' })
+        const mutAcc = (await call('submit', {
+          handoffNote: 'mut accepted',
+          mutation: { path: 'out.txt', replacement: 'weak-mut', violation: 'weakly accepted' },
+        })) as { submitted: boolean; status: string; nextAction?: string; feedback: string; mutation: { status: string; accepted: boolean } }
+        assert.equal(mutAcc.submitted, false)
+        assert.equal(mutAcc.status, 'mutation-accepted')
+        assert.equal(mutAcc.mutation.status, 'accepted')
+        assert.equal(mutAcc.mutation.accepted, true)
+        if (maxRevisions > 0) {
+          assert.equal(mutAcc.nextAction, 'report_spec_conflict')
+        } else {
+          assert.equal(mutAcc.nextAction, undefined)
+          assert.match(mutAcc.feedback, /Repair limit reached/)
+        }
+
+        // 5. Real pass (mutant rejected with exit 10)
+        const ok = (await call('submit', {
+          handoffNote: '42 delivered',
+          mutation: { path: 'out.txt', replacement: 'near-miss', violation: 'returns BAD instead of 42' },
+        })) as { submitted: boolean; status: string; passed: boolean; mutation: { status: string; accepted: boolean } }
+        assert.equal(ok.submitted, true)
+        assert.equal(ok.status, 'submitted')
+        assert.equal(ok.passed, true)
+        assert.equal(ok.mutation.status, 'rejected')
+        assert.equal(ok.mutation.accepted, false)
+        return
+      }
+      if (req.role === 'worker-leaf') {
+        await call('write_file', { path: '/work/tag.txt', content: 'ok' })
+        await submitChild(call, 'tag.txt', 'ok')
+        return
+      }
+      await call('write_file', { path: '/work/final.txt', content: '42' })
+      await call('submit', { handoffNote: 'done' })
+    })
+
+    return new SpecTreeEngine({
+      store,
+      runner,
+      config: { ...TEST_CONFIG, maxDepth: 1, maxRevisions },
+      method: EMPTY_METHOD,
+    }).run({
+      name: `structured-submit-r${String(maxRevisions)}`,
+      goal: 'Deliver 42',
+      outputs: ['final.txt'],
+      inputsRef: store.putTextFiles('artifact', {}),
+      rootFeedback: 'private',
+      rootVerifier: exactTextVerifier('final.txt', '42'),
+    })
+  }
+
+  for (const maxRevisions of [1, 0]) {
+    const res = await runScenario(maxRevisions)
+    assert.equal(res.verdict, 'pass', res.error ?? undefined)
+    const digest = buildFailureDigest(store, res.runId)
+    const calcNode = res.nodes.find((n) => n.key === 'calc')
+    const calcSession = digest.sessions.find((s) => s.nodeId === calcNode?.id && s.role === 'worker-leaf')
+    assert.ok(calcSession)
+    assert.equal(calcSession.toolSummary.argErrors, 0, 'domain outcomes must not be counted as argErrors')
+    assert.equal(calcSession.toolSummary.failedVerifiers, 2, 'verifier-rejected + mutation-accepted')
+    assert.equal(calcSession.toolSummary.verifierErrors, 2, 'verifier-error + mutation-error')
+    const traces = readRunTraces(store, res.runId)
+    const calcTrace = traces.get(calcSession.id)
+    assert.ok(calcTrace)
+    const statuses = [...calcTrace.toolResults.values()]
+      .filter((r) => r.toolName === 'submit')
+      .map((r) => r.submitOutcome?.status)
+    assert.deepEqual(statuses, ['verifier-rejected', 'verifier-error', 'mutation-error', 'mutation-accepted', 'submitted'])
+  }
+})
+
+void test('25. session_start persists causal parentSessionId across expand -> verifier -> worker -> repair -> worker', async (t) => {
+  const { dir, store, cleanup } = makeTempStore()
+  t.after(() => { store.close(); cleanup() })
+  const runner = makeMockRunner(async (req, call) => {
+    const node = store.getNode(req.nodeId)
+    if (req.role === 'planner-expand' && node.key === 'root') {
+      await call('commit_partition', {
+        rationale: 'Split into x and y',
+        children: [
+          { key: 'x', goal: 'Write good to x.txt', outputs: ['x.txt'], dependsOn: [] },
+          { key: 'y', goal: 'Write ok to y.txt', outputs: ['y.txt'], dependsOn: [] },
+        ],
+      })
+    } else if (req.role === 'planner-verifier') {
+      const key = childKeyFromAssignment(req.assignment)
+      await call('commit_verifier', exactTextVerifier(`${key}.txt`, key === 'x' ? 'WRONG' : 'ok'))
+    } else if (req.role === 'planner-expand') {
+      await call('commit_leaf', { rationale: `leaf ${node.key}` })
+    } else if (req.role === 'planner-repair') {
+      await call('commit_repair', { edits: [{ path: 'verify.py', oldText: '"WRONG"', newText: '"good"' }] })
+    } else if (req.role === 'worker-leaf' && node.key === 'x') {
+      await call('write_file', { path: '/work/x.txt', content: 'good' })
+      if (node.revision === 0) {
+        await call('run_verifier', {})
+        await call('report_spec_conflict', { evidence: 'Verifier checks WRONG instead of good.' })
+      } else {
+        await submitChild(call, 'x.txt', 'good delivered')
+      }
+    } else if (req.role === 'worker-leaf') {
+      await call('write_file', { path: '/work/y.txt', content: 'ok' })
+      await submitChild(call, 'y.txt', 'ok delivered')
+    } else {
+      await call('write_file', { path: '/work/final.txt', content: 'good:ok' })
+      await call('submit', { handoffNote: 'done' })
+    }
+  })
+
+  const res = await new SpecTreeEngine({ store, runner, config: TEST_CONFIG, method: EMPTY_METHOD }).run({
+    name: 'causal-parent-session',
+    goal: 'Deliver good:ok',
+    outputs: ['final.txt'],
+    inputsRef: store.putTextFiles('artifact', {}),
+    rootFeedback: 'private',
+    rootVerifier: exactTextVerifier('final.txt', 'good:ok'),
+  })
+  assert.equal(res.verdict, 'pass', res.error ?? undefined)
+
+  const ro = Store.openReadOnly(dir)
+  try {
+    const sessions = ro.listSessions(res.runId)
+    const starts = sessionStarts(ro, res.runId)
+    const xNode = res.nodes.find((n) => n.key === 'x')
+    assert.ok(xNode)
+    const rootExpand = sessions.find((s) => s.nodeId === res.rootNodeId && s.role === 'planner-expand')
+    const verifiers = sessions.filter((s) => s.role === 'planner-verifier')
+    const xExpand = sessions.find((s) => s.nodeId === xNode.id && s.role === 'planner-expand')
+    const xWorkers = sessions.filter((s) => s.nodeId === xNode.id && s.role === 'worker-leaf')
+    const xRepair = sessions.find((s) => s.role === 'planner-repair')
+    const rootIntegrate = sessions.find((s) => s.nodeId === res.rootNodeId && s.role === 'worker-integrate')
+    assert.ok(rootExpand && xExpand && xRepair && rootIntegrate)
+    assert.equal(verifiers.length, 2)
+    assert.equal(xWorkers.length, 2)
+
+    assert.equal(starts.get(rootExpand.id)?.parentSessionId, undefined)
+    for (const v of verifiers) {
+      assert.equal(starts.get(v.id)?.parentSessionId, rootExpand.id, 'verifier parent must be root expand')
+    }
+    assert.equal(starts.get(xExpand.id)?.parentSessionId, rootExpand.id, 'child expand parent must be root expand')
+    assert.equal(starts.get(xWorkers[0].id)?.parentSessionId, xExpand.id, 'worker rev 0 parent must be child expand')
+    assert.equal(starts.get(xRepair.id)?.parentSessionId, xWorkers[0].id, 'repair parent must be worker rev 0')
+    assert.equal(starts.get(xWorkers[1].id)?.parentSessionId, xRepair.id, 'worker rev 1 parent must be repair')
+    assert.equal(starts.get(rootIntegrate.id)?.parentSessionId, rootExpand.id, 'integrate parent must be root expand')
+  } finally {
+    ro.close()
+  }
+})
+
+void test('26. Depth-2 reopen_upstream drains in-flight grandchildren before repair, classifies cancellation, and preserves parentSessionId', { timeout: 15_000 }, async (t) => {
+  const { store, cleanup } = makeTempStore()
+  t.after(() => { store.close(); cleanup() })
+  const leftStarted = Promise.withResolvers<undefined>()
+  const rightStarted = Promise.withResolvers<undefined>()
+  let rightDrainedBeforeRepair = false
+  let rightRev0Settled = false
+  let rightRuns = 0
+  let leftRuns = 0
+
+  const runner = makeMockRunner(async (req, call) => {
+    const node = store.getNode(req.nodeId)
+    if (req.role === 'planner-expand') {
+      if (node.key === 'root') {
+        await call('commit_partition', {
+          rationale: 'a feeds composite group and leaf b',
+          children: [
+            { key: 'a', goal: 'Write v2 into a.txt', outputs: ['a.txt'], dependsOn: [] },
+            { key: 'group', goal: 'Combine left+right using a', outputs: ['group.txt'], dependsOn: ['a'] },
+            { key: 'b', goal: 'Verify a into b.txt', outputs: ['b.txt'], dependsOn: ['a'] },
+          ],
+        })
+      } else if (node.key === 'group') {
+        await call('commit_partition', {
+          rationale: 'Two parallel grandchildren',
+          children: [
+            { key: 'left', goal: 'Write left.txt', outputs: ['left.txt'], dependsOn: [] },
+            { key: 'right', goal: 'Write right.txt', outputs: ['right.txt'], dependsOn: [] },
+          ],
+        })
+      } else {
+        await call('commit_leaf', { rationale: `leaf ${node.key}` })
+      }
+      return
+    }
+    if (req.role === 'planner-verifier') {
+      const key = childKeyFromAssignment(req.assignment)
+      if (key === 'a') {
+        await call('commit_verifier', pyVerifier(
+          'import pathlib, sys\np = pathlib.Path("/candidate/a.txt")\nif not p.is_file() or not p.read_text().strip().startswith("v"): sys.exit(10)\n',
+        ))
+      } else {
+        await call('commit_verifier', exactTextVerifier(`${key}.txt`, key === 'group' ? 'LR-v2' : `${key}-ok`))
+      }
+      return
+    }
+    if (req.role === 'planner-repair') {
+      rightDrainedBeforeRepair = rightRev0Settled
+      await call('commit_repair', {
+        edits: [{ path: 'verify.py', oldText: '.startswith("v")', newText: ' == "v2"' }],
+      })
+      return
+    }
+    if (req.role === 'worker-leaf') {
+      if (node.key === 'a') {
+        await call('write_file', { path: '/work/a.txt', content: node.revision === 0 ? 'v1' : 'v2' })
+        await submitChild(call, 'a.txt', `a rev ${String(node.revision)}`, 'bad')
+      } else if (node.key === 'left') {
+        leftRuns++
+        if (leftRuns === 1) {
+          leftStarted.resolve(undefined)
+          await new Promise<void>((_, reject) => {
+            const onAbort = () => { reject(req.signal.reason instanceof Error ? req.signal.reason : new Error(String(req.signal.reason))) }
+            if (req.signal.aborted) { onAbort(); return }
+            req.signal.addEventListener('abort', onAbort, { once: true })
+          })
+        }
+        await call('write_file', { path: '/work/left.txt', content: 'left-ok' })
+        await submitChild(call, 'left.txt', 'left ok', 'bad')
+      } else if (node.key === 'right') {
+        rightRuns++
+        if (rightRuns === 1) {
+          rightStarted.resolve(undefined)
+          await new Promise<void>((resolve) => {
+            if (req.signal.aborted) { resolve(); return }
+            req.signal.addEventListener('abort', () => { resolve() }, { once: true })
+          })
+          // Simulate slow sandbox cleanup that outlives fast sibling `left`.
+          await new Promise((r) => setTimeout(r, 80))
+          rightRev0Settled = true
+          req.signal.throwIfAborted()
+        }
+        await call('write_file', { path: '/work/right.txt', content: 'right-ok' })
+        await submitChild(call, 'right.txt', 'right ok', 'bad')
+      } else if (node.key === 'b') {
+        const aVal = ((await call('read_file', { path: '/upstream/a/a.txt' })) as { text: string }).text.trim()
+        if (aVal !== 'v2') {
+          await leftStarted.promise
+          await rightStarted.promise
+          await call('reopen_upstream', { upstreamKey: 'a', evidence: 'Need v2, got v1' })
+          return
+        }
+        await call('write_file', { path: '/work/b.txt', content: 'b-ok' })
+        await submitChild(call, 'b.txt', 'b ok', 'bad')
+      }
+      return
+    }
+    if (node.key === 'group') {
+      await call('write_file', { path: '/work/group.txt', content: 'LR-v2' })
+      await submitChild(call, 'group.txt', 'group ok', 'bad')
+      return
+    }
+    await call('write_file', { path: '/work/final.txt', content: 'done' })
+    await call('submit', { handoffNote: 'done' })
+  })
+
+  const res = await new SpecTreeEngine({
+    store,
+    runner,
+    config: { ...TEST_CONFIG, maxDepth: 2, concurrency: 4 },
+    method: EMPTY_METHOD,
+  }).run({
+    name: 'depth2-reopen-drain',
+    goal: 'Deliver done',
+    outputs: ['final.txt'],
+    inputsRef: store.putTextFiles('artifact', {}),
+    rootFeedback: 'private',
+    rootVerifier: exactTextVerifier('final.txt', 'done'),
+  })
+
+  assert.equal(res.verdict, 'pass', res.error ?? undefined)
+  assert.equal(rightDrainedBeforeRepair, true, 'slow grandchild MUST drain before parent runs repair/invalidation')
+  const digest = buildFailureDigest(store, res.runId)
+  const failedGrandchildren = digest.sessions.filter((s) => s.outcome === 'failed')
+  assert.ok(failedGrandchildren.length >= 2)
+  for (const s of failedGrandchildren) {
+    assert.equal(s.failure, 'sibling-cancellation', `Expected sibling-cancellation for ${s.error ?? ''}`)
+  }
+  const sessions = store.listSessions(res.runId)
+  const starts = sessionStarts(store, res.runId)
+  const repair = sessions.find((s) => s.role === 'planner-repair')
+  const groupNode = res.nodes.find((n) => n.key === 'group')
+  const groupIntegrate = sessions.find((s) => s.nodeId === groupNode?.id && s.role === 'worker-integrate')
+  assert.ok(repair && groupIntegrate)
+  assert.equal(starts.get(groupIntegrate.id)?.parentSessionId, repair.id, 'invalidated composite integrate must link to repair')
+})
+
+void test('27. Concurrent reopen_upstream escalations from two siblings both repair without dropping the second', { timeout: 15_000 }, async (t) => {
+  const { store, cleanup } = makeTempStore()
+  t.after(() => { store.close(); cleanup() })
+  const b1Started = Promise.withResolvers<undefined>()
+  const b2Started = Promise.withResolvers<undefined>()
+  const b1Reopened = Promise.withResolvers<undefined>()
+  let b1Runs = 0
+  let b2Runs = 0
+  let repairs = 0
+
+  const runner = makeMockRunner(async (req, call) => {
+    const node = store.getNode(req.nodeId)
+    if (req.role === 'planner-expand' && node.key === 'root') {
+      await call('commit_partition', {
+        rationale: 'Two independent chains a1->b1 and a2->b2',
+        children: [
+          { key: 'a1', goal: 'Write a1', outputs: ['a1.txt'], dependsOn: [] },
+          { key: 'a2', goal: 'Write a2', outputs: ['a2.txt'], dependsOn: [] },
+          { key: 'b1', goal: 'Consume a1', outputs: ['b1.txt'], dependsOn: ['a1'] },
+          { key: 'b2', goal: 'Consume a2', outputs: ['b2.txt'], dependsOn: ['a2'] },
+        ],
+      })
+      return
+    }
+    if (req.role === 'planner-verifier') {
+      const key = childKeyFromAssignment(req.assignment)
+      if (key === 'a1' || key === 'a2') {
+        await call('commit_verifier', pyVerifier(
+          `import pathlib, sys\np = pathlib.Path("/candidate/${key}.txt")\nif not p.is_file() or not p.read_text().strip().startswith("v"): sys.exit(10)\n`,
+        ))
+      } else {
+        await call('commit_verifier', exactTextVerifier(`${key}.txt`, `${key}-ok`))
+      }
+      return
+    }
+    if (req.role === 'planner-repair') {
+      repairs++
+      await call('commit_repair', {
+        edits: [{ path: 'verify.py', oldText: '.startswith("v")', newText: ' == "v2"' }],
+      })
+      return
+    }
+    if (req.role === 'worker-leaf') {
+      if (node.key === 'a1' || node.key === 'a2') {
+        await call('write_file', { path: `/work/${node.key}.txt`, content: node.revision === 0 ? 'v1' : 'v2' })
+        await submitChild(call, `${node.key}.txt`, `${node.key} rev ${String(node.revision)}`, 'bad')
+      } else if (node.key === 'b1') {
+        b1Runs++
+        const val = ((await call('read_file', { path: '/upstream/a1/a1.txt' })) as { text: string }).text.trim()
+        if (val !== 'v2') {
+          b1Started.resolve(undefined)
+          await b2Started.promise
+          await call('reopen_upstream', { upstreamKey: 'a1', evidence: 'a1 needs v2' })
+          b1Reopened.resolve(undefined)
+          return
+        }
+        await call('write_file', { path: '/work/b1.txt', content: 'b1-ok' })
+        await submitChild(call, 'b1.txt', 'b1 ok', 'bad')
+      } else if (node.key === 'b2') {
+        b2Runs++
+        const val = ((await call('read_file', { path: '/upstream/a2/a2.txt' })) as { text: string }).text.trim()
+        if (val !== 'v2') {
+          b2Started.resolve(undefined)
+          await b1Started.promise
+          await b1Reopened.promise
+          await new Promise((r) => setTimeout(r, 30))
+          await call('reopen_upstream', { upstreamKey: 'a2', evidence: 'a2 needs v2' })
+          return
+        }
+        await call('write_file', { path: '/work/b2.txt', content: 'b2-ok' })
+        await submitChild(call, 'b2.txt', 'b2 ok', 'bad')
+      }
+      return
+    }
+    await call('write_file', { path: '/work/final.txt', content: 'ok' })
+    await call('submit', { handoffNote: 'done' })
+  })
+
+  const res = await new SpecTreeEngine({
+    store,
+    runner,
+    config: { ...TEST_CONFIG, maxDepth: 1, concurrency: 4 },
+    method: EMPTY_METHOD,
+  }).run({
+    name: 'concurrent-reopen-upstream',
+    goal: 'Deliver ok',
+    outputs: ['final.txt'],
+    inputsRef: store.putTextFiles('artifact', {}),
+    rootFeedback: 'private',
+    rootVerifier: exactTextVerifier('final.txt', 'ok'),
+  })
+
+  assert.equal(res.verdict, 'pass', res.error ?? undefined)
+  assert.equal(repairs, 2)
+  assert.equal(res.nodes.find((n) => n.key === 'a1')?.revision, 1)
+  assert.equal(res.nodes.find((n) => n.key === 'a2')?.revision, 1)
+  assert.equal(b1Runs, 2, 'b1 must run exactly twice')
+  assert.equal(b2Runs, 2, 'b2 must NOT be dropped and re-run a third time')
+})
+
+void test('28. Composite pendingConflict repair preserves parentSessionId and typo submit preserves acceptedMutationRef', async (t) => {
+  const { store, cleanup } = makeTempStore()
+  t.after(() => { store.close(); cleanup() })
+  let sawDualReplay = false
+
+  const runner = makeMockRunner(async (req, call) => {
+    const node = store.getNode(req.nodeId)
+    if (req.role === 'planner-expand') {
+      if (node.key === 'root') {
+        await call('commit_partition', {
+          rationale: 'Composite group + leaf peer',
+          children: [
+            { key: 'group', goal: 'Write 42 into g.txt', outputs: ['g.txt'], dependsOn: [] },
+            { key: 'peer', goal: 'Write ok into p.txt', outputs: ['p.txt'], dependsOn: [] },
+          ],
+        })
+      } else if (node.key === 'group') {
+        await call('commit_partition', {
+          rationale: 'Split group into g1 and g2',
+          children: [
+            { key: 'g1', goal: 'Write 40', outputs: ['g1.txt'], dependsOn: [] },
+            { key: 'g2', goal: 'Write 2', outputs: ['g2.txt'], dependsOn: [] },
+          ],
+        })
+      } else {
+        await call('commit_leaf', { rationale: `leaf ${node.key}` })
+      }
+      return
+    }
+    if (req.role === 'planner-verifier') {
+      const key = childKeyFromAssignment(req.assignment)
+      if (key === 'group') {
+        await call('commit_verifier', pyVerifier(
+          'import pathlib, sys\np = pathlib.Path("/candidate/g.txt")\ntry:\n    assert int(p.read_text().strip()) > 0\nexcept Exception:\n    sys.exit(10)\n',
+        ))
+      } else {
+        await call('commit_verifier', exactTextVerifier(`${key === 'peer' ? 'p' : key}.txt`, key === 'g1' ? '40' : key === 'g2' ? '2' : 'ok'))
+      }
+      return
+    }
+    if (req.role === 'planner-repair') {
+      const replay = (await call('commit_repair', {
+        edits: [{ path: 'verify.py', oldText: '> 0', newText: '== 42' }],
+      })) as { mutationReplayRef?: string }
+      sawDualReplay = typeof replay.mutationReplayRef === 'string'
+      return
+    }
+    if (req.role === 'worker-leaf') {
+      const file = node.key === 'peer' ? 'p.txt' : `${node.key}.txt`
+      const val = node.key === 'g1' ? '40' : node.key === 'g2' ? '2' : 'ok'
+      await call('write_file', { path: `/work/${file}`, content: val })
+      await submitChild(call, file, `${node.key} ok`, 'bad')
+      return
+    }
+    if (node.key === 'group') {
+      await call('write_file', { path: '/work/g.txt', content: '42' })
+      if (node.revision === 0) {
+        await call('write_file', { path: '/work/near-miss', content: '7' })
+        const mutAcc = (await call('submit', {
+          handoffNote: 'try 42',
+          mutation: { path: 'g.txt', replacement: 'near-miss', violation: 'Returns 7 instead of 42' },
+        })) as { status: string }
+        assert.equal(mutAcc.status, 'mutation-accepted')
+        // Retried submit with a typo replacement throws ToolArgsError on the reused candidate;
+        // acceptedMutationRef must survive for the subsequent report_spec_conflict!
+        await assert.rejects(
+          call('submit', {
+            handoffNote: 'typo retry',
+            mutation: { path: 'g.txt', replacement: 'nonexistent-file', violation: 'typo' },
+          }),
+          /Declared output is missing/,
+        )
+        await call('report_spec_conflict', { evidence: 'Verifier only checks > 0 and accepted 7.' })
+        return
+      }
+      await submitChild(call, 'g.txt', 'group 42', '7')
+      return
+    }
+    await call('write_file', { path: '/work/final.txt', content: '42:ok' })
+    await call('submit', { handoffNote: 'done' })
+  })
+
+  const res = await new SpecTreeEngine({
+    store,
+    runner,
+    config: { ...TEST_CONFIG, maxDepth: 2, concurrency: 4 },
+    method: EMPTY_METHOD,
+  }).run({
+    name: 'composite-repair-parent-session',
+    goal: 'Deliver 42:ok',
+    outputs: ['final.txt'],
+    inputsRef: store.putTextFiles('artifact', {}),
+    rootFeedback: 'private',
+    rootVerifier: exactTextVerifier('final.txt', '42:ok'),
+  })
+
+  assert.equal(res.verdict, 'pass', res.error ?? undefined)
+  assert.equal(sawDualReplay, true, 'acceptedMutationRef must survive ToolArgsError on reused candidate')
+  const sessions = store.listSessions(res.runId)
+  const starts = sessionStarts(store, res.runId)
+  const groupNode = res.nodes.find((n) => n.key === 'group')
+  assert.ok(groupNode)
+  const groupIntegrates = sessions.filter((s) => s.nodeId === groupNode.id && s.role === 'worker-integrate')
+  const groupRepair = sessions.find((s) => s.role === 'planner-repair')
+  assert.equal(groupIntegrates.length, 2)
+  assert.ok(groupRepair)
+  assert.equal(starts.get(groupRepair.id)?.parentSessionId, groupIntegrates[0].id)
+  assert.equal(starts.get(groupIntegrates[1].id)?.parentSessionId, groupRepair.id, 'composite worker-integrate rev 1 must link to planner-repair')
+  const atif = buildAtifTrajectory(store, res.runId)
+  assert.equal(atif.extra?.unlinked_subagents, undefined)
 })

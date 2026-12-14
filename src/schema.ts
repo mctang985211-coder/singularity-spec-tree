@@ -43,6 +43,24 @@ export function topologicalWaves(nodes: readonly { key: string; dependsOn: reado
   return waves
 }
 
+export function dependencyClosure(
+  nodes: readonly { key: string; dependsOn: readonly string[] }[],
+  rootKey: string,
+): Set<string> {
+  const affected = new Set<string>([rootKey])
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const node of nodes) {
+      if (!affected.has(node.key) && node.dependsOn.some((dep) => affected.has(dep))) {
+        affected.add(node.key)
+        grew = true
+      }
+    }
+  }
+  return affected
+}
+
 export const fileSchemas = {
   read_file: z.strictObject({
     path: z.string().min(1),
@@ -142,6 +160,8 @@ export const verifierReceipt = z.object({
   candidateRef: shaRef,
   inheritedRefs: z.record(z.string(), shaRef).optional(),
   upstreamRefs: z.record(z.string(), shaRef).optional(),
+  reward: z.number().optional(),
+  metrics: z.record(z.string(), z.union([z.number(), z.boolean(), z.string()])).optional(),
 })
 export type VerifierReceipt = z.infer<typeof verifierReceipt>
 
@@ -158,7 +178,7 @@ export const childContract = z.strictObject({
 })
 export type ChildContract = z.infer<typeof childContract>
 
-const partitionDraft = z.strictObject({
+export const partitionDraft = z.strictObject({
   rationale: z.string(),
   interfaceRef: shaRef.nullable(),
   children: z.array(childContract).min(2),
@@ -220,9 +240,14 @@ export const taskNode = z.strictObject({
   revision: z.number().int().nonnegative(),
   children: z.array(z.string()),
   partitionDraft: partitionDraft.optional(),
+  partitionFallback: z.strictObject({
+    reason: z.enum(['verifier-output-limit', 'request-budget']),
+    draftRef: shaRef,
+  }).optional(),
   rationale: z.string().nullable(),
   discoveredFacts: z.string().nullable(),
   workerDraftRef: shaRef.optional(),
+  privateRejections: z.number().int().nonnegative().optional(),
   pendingConflict: z.strictObject({
     evidence: z.string(),
     suggestedFix: z.string().optional(),
@@ -236,6 +261,52 @@ export const taskNode = z.strictObject({
   error: z.string().nullable(),
 })
 export type TaskNode = z.infer<typeof taskNode>
+
+export function createTaskNode(p: {
+  id: string
+  runId: string
+  parentId: string | null
+  depth: number
+  key: string
+  goal: string
+  outputs: readonly string[]
+  dependsOn?: readonly string[]
+  inputsRef: string
+  interfaceRef: string | null
+  verifier: VerifierSpec
+  verifierRef: string
+  verifierOrigin: VerifierOrigin
+  feedback: 'public' | 'private'
+  privateRejections?: number
+}): TaskNode {
+  return {
+    id: p.id,
+    runId: p.runId,
+    parentId: p.parentId,
+    depth: p.depth,
+    key: p.key,
+    goal: p.goal,
+    outputs: p.outputs.map(relPath),
+    dependsOn: [...(p.dependsOn ?? [])],
+    inputsRef: p.inputsRef,
+    interfaceRef: p.interfaceRef,
+    verifier: p.verifier,
+    verifierRef: p.verifierRef,
+    verifierOrigin: p.verifierOrigin,
+    feedback: p.feedback,
+    ...(p.privateRejections !== undefined ? { privateRejections: p.privateRejections } : {}),
+    kind: null,
+    state: 'pending',
+    revision: 0,
+    children: [],
+    rationale: null,
+    discoveredFacts: null,
+    deliveryRef: null,
+    receiptRef: null,
+    handoffNote: null,
+    error: null,
+  }
+}
 
 export const sessionRole = z.enum([
   'planner-expand',

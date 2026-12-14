@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   traceRef TEXT,
   outcome TEXT NOT NULL,
   error TEXT,
+  failureCode TEXT,
   started INTEGER NOT NULL,
   ended INTEGER
 );
@@ -67,7 +68,13 @@ CREATE TABLE IF NOT EXISTS session_start (
   revision INTEGER NOT NULL,
   state TEXT NOT NULL,
   kind TEXT,
-  verifierRef TEXT NOT NULL
+  verifierRef TEXT NOT NULL,
+  parentSessionId TEXT
+);
+CREATE TABLE IF NOT EXISTS session_targets (
+  sessionId TEXT PRIMARY KEY REFERENCES sessions(id),
+  childKey TEXT NOT NULL,
+  revision INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS session_mounts (
   sessionId TEXT PRIMARY KEY REFERENCES sessions(id),

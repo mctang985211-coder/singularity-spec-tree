@@ -1,40 +1,29 @@
 import { randomUUID } from 'node:crypto'
 import { ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
+import { checkPartitionCapacity, mergeInterfaces, partitionCapacity, recoverStagedPartition, validatePartition } from './partition.ts'
 import { readPlannerFileTool } from './inputs.ts'
 import { runTrackedSession, tool, type SessionRunner } from './llm.ts'
 import {
-  formatPlannerExpandAssignment,
-  formatPlannerRepairAssignment,
-  plannerExpandPrompt,
-  plannerRepairPrompt,
-  plannerVerifierPrompt,
+  formatPlannerExpandAssignment, formatPlannerRepairAssignment, formatPlannerVerifierAssignment,
+  plannerExpandPrompt, plannerRepairPrompt, plannerVerifierPrompt,
 } from './prompts.ts'
 import {
-  artifactManifest,
-  childContract,
-  pathsOverlap,
-  relPath,
-  topologicalWaves,
-  verifierSpec,
-  type ArtifactManifest,
-  type ChildContract,
-  type MethodBundle,
-  type PartitionDraft,
-  type RunConfig,
-  type TaskNode,
-  type VerifierSpec,
+  artifactManifest, childContract, createTaskNode, verifierSpec,
+  type ChildContract, type MethodBundle, type PartitionDraft, type RunConfig, type TaskNode, type VerifierSpec,
 } from './schema.ts'
 import { toErr, type Store } from './store.ts'
 import { checkChildMounts, inheritedPlaceholders, upstreamContracts } from './upstream.ts'
-import { admitChildVerifier, applyVerifierRepair, repairVerifierArgs } from './verifier.ts'
+import { admitChildVerifier, applyVerifierRepair, dryRunVerifier, repairVerifierArgs } from './verifier.ts'
 import { replayRepair } from './replay.ts'
+import type { SandboxBackend } from './sandbox.ts'
 
 export type RuntimeDeps = {
   store: Store
   runner: SessionRunner
   config: RunConfig
   method: MethodBundle
+  readonly sandbox?: SandboxBackend
 }
 
 const CommitLeafArgs = z.strictObject({ rationale: z.string().min(1) })
@@ -42,6 +31,11 @@ const CommitPartitionArgs = z.strictObject({
   rationale: z.string().min(1),
   interfaces: z.record(z.string().min(1), z.string()).default({}),
   children: z.array(childContract).min(2),
+})
+
+const TestVerifierArgs = z.strictObject({
+  verifier: verifierSpec,
+  candidateFiles: z.record(z.string().min(1), z.string()).default({}),
 })
 
 export async function runParallel<T>(
@@ -60,39 +54,6 @@ export async function runParallel<T>(
   }
 }
 
-function mergeInterfaces(store: Store, parentRef: string | null, additions: Record<string, string>): string | null {
-  const entries = Object.entries(additions)
-  if (!entries.length) return parentRef
-  const files = parentRef ? store.readJson(parentRef, artifactManifest).files : []
-  for (const [raw, content] of entries) {
-    const path = relPath(raw)
-    const overlap = files.find((file) => pathsOverlap(file.path, path))
-    if (overlap) {
-      throw new Error(`Partition interface path "${path}" overlaps shared interface file "${overlap.path}". Omit inherited files from interfaces. Supply only new, non-overlapping paths.`)
-    }
-    const buf = Buffer.from(content, 'utf8')
-    files.push({ path, blob: store.putBlob(buf), mode: 0o644, bytes: buf.length })
-  }
-  files.sort((a, b) => a.path.localeCompare(b.path))
-  return store.putJson({ kind: 'interface', outputs: files.map((f) => f.path), files } satisfies ArtifactManifest)
-}
-
-function validatePartition(children: readonly ChildContract[], maxFanout: number): void {
-  if (children.length < 2 || children.length > maxFanout) {
-    throw new Error(`Partition requires 2..${String(maxFanout)} children (got ${String(children.length)})`)
-  }
-  const allOutputs: { key: string; out: string }[] = []
-  for (const c of children) {
-    for (const raw of c.outputs) {
-      const out = relPath(raw)
-      const clash = allOutputs.find((prev) => pathsOverlap(prev.out, out))
-      if (clash) throw new Error(`Overlapping sibling outputs: "${c.key}:${out}" overlaps "${clash.key}:${clash.out}"`)
-      allOutputs.push({ key: c.key, out })
-    }
-  }
-  topologicalWaves(children)
-}
-
 function activatePartition(
   store: Store,
   node: TaskNode,
@@ -102,32 +63,22 @@ function activatePartition(
 ): void {
   store.transact(() => {
     node.children = children.map(({ contract, verification }) => {
-      const child: TaskNode = {
+      const child = createTaskNode({
         id: randomUUID(),
         runId: node.runId,
         parentId: node.id,
         depth: node.depth + 1,
         key: contract.key,
         goal: contract.goal,
-        outputs: contract.outputs.map(relPath),
-        dependsOn: [...contract.dependsOn],
+        outputs: contract.outputs,
+        dependsOn: contract.dependsOn,
         inputsRef: node.inputsRef,
         interfaceRef: childInterfaceRef,
         verifier: verification.spec,
         verifierRef: verification.ref,
         verifierOrigin: 'planner-spec',
         feedback: 'public',
-        kind: null,
-        state: 'pending',
-        revision: 0,
-        children: [],
-        rationale: null,
-        discoveredFacts: null,
-        deliveryRef: null,
-        receiptRef: null,
-        handoffNote: null,
-        error: null,
-      }
+      })
       store.saveNode(child)
       return child.id
     })
@@ -142,14 +93,14 @@ function activatePartition(
 export async function planExpansion(
   deps: RuntimeDeps,
   node: TaskNode,
-  ctx: { runStarted: number; signal: AbortSignal },
-): Promise<void> {
+  ctx: { runStarted: number; signal: AbortSignal; parentSessionId?: string },
+): Promise<string | undefined> {
   if (node.depth >= deps.config.maxDepth) {
     node.kind = 'leaf'
     node.state = 'expanded'
     node.rationale = 'Reached maxDepth; executing directly as leaf.'
     deps.store.saveNode(node)
-    return
+    return undefined
   }
 
   node.state = 'expanding'
@@ -161,13 +112,18 @@ export async function planExpansion(
     : { inlined: {}, omitted: [] }
 
   const committed = () => node.kind !== null || node.partitionDraft !== undefined
+  const capacity = partitionCapacity(deps.store, deps.config, node)
+  // An escalation can be resumed after other branches have used its headroom.
+  const remaining = deps.config.budget.requests - deps.store.runUsage(node.runId).requests
+  const requireSplit = node.discoveredFacts !== null && remaining > capacity.minimumRequestsForTwoChildren
   const tools: ToolDefinition[] = [
     tool(
       'commit_partition',
-      'Submit child contracts and DAG. interfaces contains only NEW files. Existing /interface paths are inherited automatically. Use {} when no additions are needed.',
+      'Commit the smallest independently verifiable DAG. Each child owns disjoint relative outputs. dependsOn names direct sibling producers. interfaces maps only NEW relative paths to shared file contents. Inherited /interface files are automatic.',
       CommitPartitionArgs,
       (outline, exec) => {
         if (committed()) throw new ToolArgsError(['Decision already committed for this node'])
+        checkPartitionCapacity(deps.store, deps.config, node, outline.children.length, 'commit_partition')
         let sharedInterfaceRef: string | null
         try {
           validatePartition(outline.children, deps.config.maxFanout)
@@ -191,11 +147,11 @@ export async function planExpansion(
     ),
   ]
 
-  if (node.discoveredFacts === null) {
+  if (!requireSplit) {
     tools.unshift(
       tool(
         'commit_leaf',
-        'Stop expanding and assign this Task directly to one autonomous Worker as a deep module.',
+        'Assign to one Worker. Explain the cohesive behavior, critical check and why separate verifiers would add little value.',
         CommitLeafArgs,
         (args, exec) => {
           if (committed()) throw new ToolArgsError(['Decision already committed for this node'])
@@ -214,39 +170,33 @@ export async function planExpansion(
     tools.push(readPlannerFileTool(deps.store, node.inputsRef, node.interfaceRef))
   }
 
-  await runTrackedSession(deps.store, deps.runner, {
-    runId: node.runId,
-    nodeId: node.id,
-    role: 'planner-expand',
-    model: deps.config.models.planner,
-    config: deps.config,
-    prompt: plannerExpandPrompt,
+  const { sessionId } = await runTrackedSession(deps.store, deps.runner, {
+    runId: node.runId, nodeId: node.id, role: 'planner-expand', parentSessionId: ctx.parentSessionId,
+    model: deps.config.models.planner, config: deps.config, prompt: plannerExpandPrompt(requireSplit),
+    isComplete: committed, tools, runStarted: ctx.runStarted, signal: ctx.signal,
     assignment: formatPlannerExpandAssignment({
-      node,
-      parentGoal: node.parentId === null ? null : deps.store.getNode(node.parentId).goal,
-      upstreams: upstreamContracts(deps.store, node),
-      maxDepth: deps.config.maxDepth,
-      maxFanout: deps.config.maxFanout,
-      inlinedInputs,
-      omittedInputs,
-      inlinedInterfaces,
-      omittedInterfaces,
-      methodInstructions: deps.method.planner,
+      node, parentGoal: node.parentId === null ? null : deps.store.getNode(node.parentId).goal,
+      upstreams: upstreamContracts(deps.store, node), maxDepth: deps.config.maxDepth, maxFanout: deps.config.maxFanout, requireSplit,
+      execution: {
+        ...capacity, concurrency: deps.config.concurrency,
+        workerToolCalls: deps.config.models.worker.toolCalls, workerWallMs: deps.config.models.worker.wallMs,
+        workerContextTokens: deps.config.models.worker.contextTokens, verifierOutputTokens: deps.config.models.planner.outputTokens,
+      },
+      inlinedInputs, omittedInputs, inlinedInterfaces, omittedInterfaces, methodInstructions: deps.method.planner,
     }),
-    tools,
-    runStarted: ctx.runStarted,
-    signal: ctx.signal,
   })
 
   if (!committed()) throw new Error(`Planner ended without committing leaf or partition on ${node.key}`)
+  return sessionId
 }
 
 export async function authorChildVerifiers(
   deps: RuntimeDeps,
   node: TaskNode,
   draft: PartitionDraft,
-  ctx: { runStarted: number; signal: AbortSignal },
+  ctx: { runStarted: number; signal: AbortSignal; parentSessionId?: string },
 ): Promise<void> {
+  if (recoverStagedPartition(deps.store, deps.config, node)) return
   const inputs = deps.store.readArtifactTextFiles(node.inputsRef)
   const inherited = upstreamContracts(deps.store, node, true)
   const placeholders = inheritedPlaceholders(inherited)
@@ -269,7 +219,22 @@ export async function authorChildVerifiers(
 
   const author = async (child: ChildContract, signal: AbortSignal): Promise<void> => {
     const tools: ToolDefinition[] = [
-      tool('commit_verifier', 'Submit the black-box verifier for this child.', verifierSpec, async (verifier, exec) => {
+      tool(
+        'test_verifier',
+        'Dry-run a candidate verifier in a fresh sandbox against ephemeral candidateFiles (tiny toy witness or known-bad stub, discarded after the run). Does not commit.',
+        TestVerifierArgs,
+        (args, exec) =>
+          dryRunVerifier(deps, {
+            spec: args.verifier,
+            candidateFiles: args.candidateFiles,
+            inputsRef: node.inputsRef,
+            interfaceRef: draft.interfaceRef,
+            dependsOn: child.dependsOn,
+            inheritedPlaceholders: placeholders,
+            signal: exec.signal,
+          }),
+      ),
+      tool('commit_verifier', 'Submit files keyed by relative name and argv invoking a /verifier/ file. Admission checks syntax and invalid outputs. Self-check a valid observation first. Use exit 10 for a deliberate rejection and keep harness errors distinct.', verifierSpec, async (verifier, exec) => {
         if (draft.verifiers.some((item) => item.key === child.key)) {
           throw new ToolArgsError(['Verifier already submitted'])
         }
@@ -292,24 +257,26 @@ export async function authorChildVerifiers(
     if (inputs.omitted.length || interfaces.omitted.length) {
       tools.push(readPlannerFileTool(deps.store, node.inputsRef, draft.interfaceRef))
     }
-    const dependencies = draft.children.filter((sibling) => child.dependsOn.includes(sibling.key))
-    const assignment = [
-      `Parent goal\n${node.goal}`,
-      `Child contract\n${JSON.stringify(child, null, 2)}`,
-      `Upstream contracts\n${JSON.stringify(dependencies, null, 2)}`,
-      `Shared interface files\n${JSON.stringify(interfaces, null, 2)}`,
-      `Public inputs\n${JSON.stringify(inputs, null, 2)}`,
-    ]
-    if (inherited.length) assignment.push(`Inherited upstream contracts\n${JSON.stringify(inherited, null, 2)}`)
-    if (deps.method.planner.trim()) assignment.push(`Planner Method\n${deps.method.planner.trim()}`)
+    const assignment = formatPlannerVerifierAssignment({
+      node,
+      draft,
+      child,
+      inputs,
+      interfaces,
+      inherited,
+      methodInstructions: deps.method.planner,
+    })
     await runTrackedSession(deps.store, deps.runner, {
       runId: node.runId,
       nodeId: node.id,
       role: 'planner-verifier',
+      target: { childKey: child.key, revision: 0 },
+      parentSessionId: ctx.parentSessionId,
       model: deps.config.models.planner,
       config: deps.config,
       prompt: plannerVerifierPrompt,
-      assignment: assignment.join('\n\n'),
+      isComplete: () => draft.verifiers.some((item) => item.key === child.key),
+      assignment,
       tools,
       runStarted: ctx.runStarted,
       signal,
@@ -330,7 +297,11 @@ export async function authorChildVerifiers(
       }
     }),
     ctx.signal,
-  )
+  ).catch((error: unknown) => {
+    ctx.signal.throwIfAborted()
+    if (!recoverStagedPartition(deps.store, deps.config, node, error)) throw error
+  })
+  if (!node.partitionDraft || recoverStagedPartition(deps.store, deps.config, node)) return
 
   const latestDraft = deps.store.getNode(node.id).partitionDraft
   if (!latestDraft) throw new Error('Missing staged partition')
@@ -352,8 +323,9 @@ export async function repairChildSpec(
     suggestedFix?: string
     runStarted: number
     signal: AbortSignal
+    parentSessionId?: string
   },
-): Promise<TaskNode> {
+): Promise<{ child: TaskNode; sessionId: string }> {
   const parent = deps.store.getNode(p.parentId)
   const child = deps.store.getNode(p.childId)
   if (child.verifierOrigin !== 'planner-spec') throw new Error(`Cannot repair immutable verifier on ${child.key}`)
@@ -371,9 +343,10 @@ export async function repairChildSpec(
   const tools: ToolDefinition[] = [
     tool(
       'commit_repair',
-      'Apply exact text edits to existing verifier files or descriptions. Omit unchanged command and timeout.',
+      'Apply ordered unique literal edits to existing verifier files. Omit unchanged command and timeout. Admission and replay run before commit. On error retry against the original source.',
       repairVerifierArgs,
       async (args, exec) => {
+        if (repaired.value) throw new ToolArgsError(['Repair already committed'])
         const verifier = applyVerifierRepair(child.verifier, args)
         const verifierRef = await admitChildVerifier(deps, {
           spec: verifier,
@@ -386,6 +359,7 @@ export async function repairChildSpec(
           label: 'Repaired verifier failed sanity gate',
         })
         const replay = await replayRepair(deps, { ...child, verifier, verifierRef }, exec.signal)
+        exec.signal.throwIfAborted()
         repaired.value = { verifier, verifierRef }
         exec.concludeTurn()
         return { repaired: child.key, revision: child.revision + 1, ...replay }
@@ -394,19 +368,23 @@ export async function repairChildSpec(
     readPlannerFileTool(deps.store, child.inputsRef, child.interfaceRef),
   ]
 
-  await runTrackedSession(deps.store, deps.runner, {
+  const { sessionId } = await runTrackedSession(deps.store, deps.runner, {
     runId: parent.runId,
     nodeId: parent.id,
     role: 'planner-repair',
+    target: { childKey: child.key, revision: child.revision + 1 },
+    parentSessionId: p.parentSessionId,
     model: deps.config.models.planner,
     config: deps.config,
     prompt: plannerRepairPrompt,
+    isComplete: () => repaired.value !== null,
     assignment: formatPlannerRepairAssignment({
       parent,
       child,
       upstreams,
       reason: p.reason,
       evidence: p.evidence,
+      inputFiles: deps.store.readJson(child.inputsRef, artifactManifest).files.map((f) => f.path),
       suggestedFix: p.suggestedFix,
       inlinedInterfaces,
       omittedInterfaces,
@@ -430,5 +408,5 @@ export async function repairChildSpec(
   child.handoffNote = null
   child.error = null
   child.state = 'expanded'
-  return child
+  return { child, sessionId }
 }

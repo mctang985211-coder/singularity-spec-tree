@@ -1,26 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
-import {
-  chmodSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { canonicalize } from 'json-canonicalize'
 import { storeSchema } from './database.ts'
-import {
-  artifactManifest,
-  relPath,
-  type ArtifactManifest,
-  type SessionRole,
-  type TaskNode,
-} from './schema.ts'
+import { artifactManifest, relPath, type ArtifactManifest, type SessionRole, type TaskNode } from './schema.ts'
 
 export function toErr(cause: unknown): Error {
   return cause instanceof Error ? cause : new Error(String(cause))
@@ -29,14 +14,45 @@ export function toErr(cause: unknown): Error {
 export class Store {
   readonly root: string
   readonly db: DatabaseSync
+  readonly readOnly: boolean
 
-  constructor(root: string) {
+  static openReadOnly(root: string): Store {
+    return new Store(root, { readOnly: true })
+  }
+
+  constructor(root: string, options?: { readOnly?: boolean }) {
     this.root = root
+    this.readOnly = options?.readOnly === true
+    const dbPath = join(root, 'spec-tree.sqlite')
+    if (this.readOnly) {
+      if (!existsSync(dbPath)) throw new Error(`Store database not found: ${dbPath}`)
+      const hasWalFiles = existsSync(dbPath + '-wal') || existsSync(dbPath + '-shm')
+      const target = hasWalFiles ? dbPath : `${pathToFileURL(dbPath).href}?immutable=1`
+      this.db = new DatabaseSync(target, { readOnly: true })
+      return
+    }
     mkdirSync(join(root, 'objects', 'sha256'), { recursive: true })
     mkdirSync(join(root, 'work'), { recursive: true })
-    this.db = new DatabaseSync(join(root, 'spec-tree.sqlite'))
+    this.db = new DatabaseSync(dbPath)
     this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;')
     this.db.exec(storeSchema)
+    this.transact(() => {
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name='failureCode'").get()) {
+        // Only pre-code stores used this exact serialization for an author hitting max-tokens.
+        this.db.exec(`
+          ALTER TABLE sessions ADD COLUMN failureCode TEXT;
+          UPDATE sessions SET failureCode='output-limit'
+          WHERE outcome='failed' AND error='AggregateError: LlmError: Role output limit exhausted';
+        `)
+      }
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_start') WHERE name='parentSessionId'").get()) {
+        this.db.exec('ALTER TABLE session_start ADD COLUMN parentSessionId TEXT;')
+      }
+    })
+  }
+
+  private assertWritable(): void {
+    if (this.readOnly) throw new Error('Store is open read-only')
   }
 
   close() {
@@ -44,6 +60,7 @@ export class Store {
   }
 
   transact<T>(fn: () => T): T {
+    this.assertWritable()
     this.db.exec('BEGIN IMMEDIATE')
     try {
       const value = fn()
@@ -62,6 +79,7 @@ export class Store {
   }
 
   putBlob(content: string | Uint8Array): string {
+    this.assertWritable()
     const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : Buffer.from(content)
     const hex = createHash('sha256').update(buf).digest('hex')
     const path = join(this.root, 'objects', 'sha256', hex)
@@ -101,14 +119,30 @@ export class Store {
     kind: ArtifactManifest['kind'],
     files: Record<string, string>,
     mode = 0o644,
+    maxBytes?: number,
   ): string {
-    const entries = Object.entries(files)
-      .map(([raw, content]) => {
-        const path = relPath(raw)
-        const buf = Buffer.from(content, 'utf8')
-        return { path, blob: this.putBlob(buf), mode, bytes: buf.length }
-      })
+    const seen = new Set<string>()
+    const prepared: { path: string; buf: Buffer }[] = []
+    let totalBytes = 0
+    for (const [raw, content] of Object.entries(files)) {
+      const path = relPath(raw)
+      if (seen.has(path)) throw new Error(`Duplicate file path: ${path}`)
+      seen.add(path)
+      const buf = Buffer.from(content, 'utf8')
+      totalBytes += buf.length
+      if (maxBytes !== undefined && totalBytes > maxBytes) {
+        throw new Error(`Artifact exceeds maxArtifactBytes (${String(maxBytes)}): ${path}`)
+      }
+      prepared.push({ path, buf })
+    }
+    for (const { path } of prepared) {
+      for (let parent = dirname(path); parent !== '.'; parent = dirname(parent)) {
+        if (seen.has(parent)) throw new Error(`Overlapping file paths: "${parent}" and "${path}"`)
+      }
+    }
+    const entries = prepared
       .sort((a, b) => a.path.localeCompare(b.path))
+      .map(({ path, buf }) => ({ path, blob: this.putBlob(buf), mode, bytes: buf.length }))
     return this.putJson({
       kind,
       outputs: entries.map((e) => e.path),
@@ -240,6 +274,7 @@ export class Store {
   }
 
   createRun(p: { id: string; name: string; configRef: string; methodRef: string }) {
+    this.assertWritable()
     this.db
       .prepare(
         'INSERT INTO runs(id, name, configRef, methodRef, started, verdict) VALUES(?, ?, ?, ?, ?, ?)',
@@ -248,10 +283,12 @@ export class Store {
   }
 
   setRunRoot(runId: string, rootNodeId: string) {
+    this.assertWritable()
     this.db.prepare('UPDATE runs SET rootNodeId=? WHERE id=?').run(rootNodeId, runId)
   }
 
   finishRun(runId: string, verdict: 'pass' | 'fail' | 'error' | 'completed', error: string | null = null) {
+    this.assertWritable()
     this.db
       .prepare('UPDATE runs SET ended=?, verdict=?, error=? WHERE id=?')
       .run(Date.now(), verdict, error, runId)
@@ -259,123 +296,50 @@ export class Store {
 
   getRun(runId: string) {
     const row = this.db.prepare('SELECT * FROM runs WHERE id=?').get(runId) as
-      | {
-          id: string
-          name: string
-          configRef: string
-          methodRef: string
-          rootNodeId: string | null
-          started: number
-          ended: number | null
-          verdict: string
-          error: string | null
-        }
+      | { id: string; name: string; configRef: string; methodRef: string; rootNodeId: string | null; started: number; ended: number | null; verdict: string; error: string | null }
       | undefined
     if (!row) throw new Error(`Unknown run: ${runId}`)
     return row
   }
 
   saveNode(node: TaskNode) {
-    this.db
-      .prepare(
-        `INSERT INTO nodes(id, runId, parentId, depth, key, state, kind, revision, data)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           state=excluded.state,
-           kind=excluded.kind,
-           revision=excluded.revision,
-           data=excluded.data`,
-      )
-      .run(
-        node.id,
-        node.runId,
-        node.parentId,
-        node.depth,
-        node.key,
-        node.state,
-        node.kind,
-        node.revision,
-        JSON.stringify(node),
-      )
+    this.assertWritable()
+    this.db.prepare(`
+      INSERT INTO nodes(id, runId, parentId, depth, key, state, kind, revision, data) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET state=excluded.state, kind=excluded.kind, revision=excluded.revision, data=excluded.data
+    `).run(node.id, node.runId, node.parentId, node.depth, node.key, node.state, node.kind, node.revision, JSON.stringify(node))
   }
 
   getNode(id: string): TaskNode {
-    const row = this.db.prepare('SELECT data FROM nodes WHERE id=?').get(id) as
-      | { data: string }
-      | undefined
+    const row = this.db.prepare('SELECT data FROM nodes WHERE id=?').get(id) as { data: string } | undefined
     if (!row) throw new Error(`Unknown node: ${id}`)
     return JSON.parse(row.data) as TaskNode
   }
 
   listNodes(runId: string): TaskNode[] {
-    const rows = this.db
-      .prepare('SELECT data FROM nodes WHERE runId=? ORDER BY depth ASC, rowid ASC')
-      .all(runId) as { data: string }[]
+    const rows = this.db.prepare('SELECT data FROM nodes WHERE runId=? ORDER BY depth ASC, rowid ASC').all(runId) as { data: string }[]
     return rows.map((r) => JSON.parse(r.data) as TaskNode)
   }
 
   saveSession(s: {
-    id: string
-    runId: string
-    nodeId: string
-    role: SessionRole
-    provider: string
-    model: string
-    prompt: string
-    assignment: string
-    tools: unknown[]
-    traceRef: string | null
-    outcome: string
-    error: string | null
-    started: number
-    ended: number | null
+    id: string; runId: string; nodeId: string; role: SessionRole; provider: string; model: string
+    prompt: string; assignment: string; tools: unknown[]; traceRef: string | null
+    outcome: string; error: string | null; failureCode?: string; started: number; ended: number | null
   }) {
-    this.db
-      .prepare(
-        `INSERT INTO sessions(id, runId, nodeId, role, provider, model, prompt, assignment, toolsJson, traceRef, outcome, error, started, ended)
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           traceRef=excluded.traceRef,
-           outcome=excluded.outcome,
-           error=excluded.error,
-           ended=excluded.ended`,
-      )
-      .run(
-        s.id,
-        s.runId,
-        s.nodeId,
-        s.role,
-        s.provider,
-        s.model,
-        s.prompt,
-        s.assignment,
-        JSON.stringify(s.tools),
-        s.traceRef,
-        s.outcome,
-        s.error,
-        s.started,
-        s.ended,
-      )
+    this.assertWritable()
+    this.db.prepare(`
+      INSERT INTO sessions(id, runId, nodeId, role, provider, model, prompt, assignment, toolsJson, traceRef, outcome, error, failureCode, started, ended)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        traceRef=excluded.traceRef, outcome=excluded.outcome, error=excluded.error, failureCode=excluded.failureCode, ended=excluded.ended
+    `).run(s.id, s.runId, s.nodeId, s.role, s.provider, s.model, s.prompt, s.assignment, JSON.stringify(s.tools), s.traceRef, s.outcome, s.error, s.failureCode ?? null, s.started, s.ended)
   }
 
   listSessions(runId: string) {
-    return this.db
-      .prepare('SELECT * FROM sessions WHERE runId=? ORDER BY started ASC, rowid ASC')
-      .all(runId) as {
-      id: string
-      runId: string
-      nodeId: string
-      role: SessionRole
-      provider: string
-      model: string
-      prompt: string
-      assignment: string
-      toolsJson: string
-      traceRef: string | null
-      outcome: string
-      error: string | null
-      started: number
-      ended: number | null
+    return this.db.prepare('SELECT * FROM sessions WHERE runId=? ORDER BY started ASC, rowid ASC').all(runId) as {
+      id: string; runId: string; nodeId: string; role: SessionRole; provider: string; model: string
+      prompt: string; assignment: string; toolsJson: string; traceRef: string | null
+      outcome: string; error: string | null; failureCode?: string | null; started: number; ended: number | null
     }[]
   }
 
@@ -387,29 +351,15 @@ export class Store {
              coalesce(sum(coalesce(r.totalTokens, r.reservedTokens)), 0) committedTokens
       FROM sessions s LEFT JOIN requests r ON r.sessionId=s.id AND r.runId=s.runId
       WHERE s.runId=? GROUP BY s.id ORDER BY s.started, s.rowid
-    `).all(runId) as (ReturnType<Store['runUsage']> & {
-      id: string
-      nodeId: string
-      role: SessionRole
-      outcome: string
-    })[]
+    `).all(runId) as (ReturnType<Store['runUsage']> & { id: string; nodeId: string; role: SessionRole; outcome: string })[]
   }
 
   runUsage(runId: string) {
-    return this.db
-      .prepare(
-        `SELECT
-           count(*) requests,
-           coalesce(sum(totalTokens), 0) knownTokens,
-           coalesce(sum(totalTokens IS NULL), 0) unknownRequests,
-           coalesce(sum(coalesce(totalTokens, reservedTokens)), 0) committedTokens
-         FROM requests WHERE runId=?`,
-      )
-      .get(runId) as {
-      requests: number
-      knownTokens: number
-      unknownRequests: number
-      committedTokens: number
-    }
+    return this.db.prepare(`
+      SELECT count(*) requests, coalesce(sum(totalTokens), 0) knownTokens,
+             coalesce(sum(totalTokens IS NULL), 0) unknownRequests,
+             coalesce(sum(coalesce(totalTokens, reservedTokens)), 0) committedTokens
+      FROM requests WHERE runId=?
+    `).get(runId) as { requests: number; knownTokens: number; unknownRequests: number; committedTokens: number }
   }
 }

@@ -5,43 +5,20 @@ import { ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import { runTrackedSession, tool } from './llm.ts'
 import { checkMutation, mutationSpec } from './mutation.ts'
+import { checkPartitionCapacity } from './partition.ts'
 import type { RuntimeDeps } from './planner.ts'
-import { formatWorkerAssignment, workerIntegratePrompt, workerLeafPrompt } from './prompts.ts'
-import {
-  commandOutputPreview,
-  removeSandboxWorkspace,
-  Sandbox,
-  sandboxCommandTool,
-  sandboxFileTools,
-} from './sandbox.ts'
+import { formatWorkerAssignment, workerPrompt } from './prompts.ts'
+import { bwrapBackend, commandOutputPreview, removeSandboxWorkspace, sandboxCommandTool, sandboxFileTools } from './sandbox.ts'
 import { relPath, type TaskNode, type VerifierReceipt } from './schema.ts'
 import { toErr } from './store.ts'
 import { materializeUpstreams, workerMounts } from './upstream.ts'
 import { verifyDelivery } from './verifier.ts'
 
-const SubmitArgs = z.strictObject({
-  handoffNote: z.string().min(1),
-})
-
-const SpecConflictArgs = z.strictObject({
-  evidence: z.string().min(1),
-  suggestedFix: z.string().optional(),
-})
-
-const RequestSplitArgs = z.strictObject({
-  diagnostic: z.string().min(1),
-  discoveredFacts: z.string().min(1),
-})
-
-const ReopenChildArgs = z.strictObject({
-  childKey: z.string().min(1),
-  evidence: z.string().min(1),
-})
-
-const ReopenUpstreamArgs = z.strictObject({
-  upstreamKey: z.string().min(1),
-  evidence: z.string().min(1),
-})
+const SubmitArgs = z.strictObject({ handoffNote: z.string().min(1) })
+const SpecConflictArgs = z.strictObject({ evidence: z.string().min(1), suggestedFix: z.string().optional() })
+const RequestSplitArgs = z.strictObject({ diagnostic: z.string().min(1), discoveredFacts: z.string().min(1) })
+const ReopenChildArgs = z.strictObject({ childKey: z.string().min(1), evidence: z.string().min(1) })
+const ReopenUpstreamArgs = z.strictObject({ upstreamKey: z.string().min(1), evidence: z.string().min(1) })
 
 export type WorkerOutcome =
   | { kind: 'submitted'; deliveryRef: string; receiptRef: string; handoffNote: string }
@@ -59,48 +36,35 @@ export async function runWorker(
     inheritedRefs: Readonly<Record<string, string>>
     reopenableUpstreams?: readonly string[]
     children?: TaskNode[]
-    ctx: { runStarted: number; signal: AbortSignal }
+    ctx: { runStarted: number; signal: AbortSignal; parentSessionId?: string }
   },
-): Promise<WorkerOutcome> {
+): Promise<WorkerOutcome & { sessionId: string }> {
   const { node } = p
+  const reopenableChildren = (p.children ?? [])
+    .filter((child) => child.revision < deps.config.maxRevisions)
+    .map((child) => child.key)
   const publicVerifier = node.feedback === 'public' ? node.verifierRef : null
   let acceptedMutationRef: string | undefined
-  let privateAttempts = 0
-  const maxPrivateAttempts = deps.config.maxRevisions + 1
+  const remainingSubmissions = () => Math.max(0, deps.config.maxRevisions + 1 - (node.privateRejections ?? 0))
   node.state = 'executing'
   deps.store.saveNode(node)
 
-  const attemptDir = join(
-    deps.store.root,
-    'work',
-    `${node.id}-r${String(node.revision)}-${randomUUID().slice(0, 8)}`,
-  )
-  const workDir = join(attemptDir, 'work')
-  const tmpDir = join(attemptDir, 'tmp')
-  const inputDir = join(attemptDir, 'input')
-  const interfaceDir = join(attemptDir, 'interface')
-  const partitionInterfaceDir = join(attemptDir, 'partition-interface')
-  const upstreamDir = join(attemptDir, 'upstream')
-  const inheritedDir = join(attemptDir, 'inherited')
-  const childrenDir = join(attemptDir, 'children')
-  const methodDir = join(attemptDir, 'method')
-  const verifierDir = join(attemptDir, 'verifier')
-  for (const d of [workDir, tmpDir, inputDir, interfaceDir, childrenDir, methodDir, verifierDir]) {
-    mkdirSync(d, { recursive: true })
-  }
+  const attemptDir = join(deps.store.root, 'work', `${node.id}-r${String(node.revision)}-${randomUUID().slice(0, 8)}`)
+  const dir = (name: string) => join(attemptDir, name)
+  const [workDir, tmpDir, inputDir, interfaceDir, partitionInterfaceDir, upstreamDir, inheritedDir, childrenDir, methodDir, verifierDir] = [
+    'work', 'tmp', 'input', 'interface', 'partition-interface', 'upstream', 'inherited', 'children', 'method', 'verifier',
+  ].map(dir)
+  for (const d of [workDir, tmpDir, inputDir, interfaceDir, childrenDir, methodDir, verifierDir]) mkdirSync(d, { recursive: true })
   if (node.workerDraftRef) deps.store.materialize(node.workerDraftRef, workDir)
 
   const inputManifest = deps.store.materialize(node.inputsRef, inputDir)
-  const interfaceManifest = node.interfaceRef
-    ? deps.store.materialize(node.interfaceRef, interfaceDir)
-    : null
+  const interfaceManifest = node.interfaceRef ? deps.store.materialize(node.interfaceRef, interfaceDir) : null
   const partitionFiles: string[] = []
   if (p.mode === 'integrate') {
     mkdirSync(partitionInterfaceDir)
     const partitionInterfaceRef = p.children?.[0]?.interfaceRef
     if (partitionInterfaceRef) {
-      const manifest = deps.store.materialize(partitionInterfaceRef, partitionInterfaceDir)
-      partitionFiles.push(...manifest.files.map((file) => file.path))
+      partitionFiles.push(...deps.store.materialize(partitionInterfaceRef, partitionInterfaceDir).files.map((f) => f.path))
     }
   }
   materializeUpstreams(deps.store, upstreamDir, p.upstreamRefs)
@@ -113,15 +77,10 @@ export async function runWorker(
   }
   writeFileSync(join(methodDir, 'METHOD.md'), deps.method.worker + '\n', 'utf8')
   const methodFileNames = Object.keys(deps.method.workerFiles).sort()
-  if (methodFileNames.length) {
-    const mRef = deps.store.putTextFiles('method', deps.method.workerFiles, 0o755)
-    deps.store.materialize(mRef, methodDir)
-  }
-  if (publicVerifier) {
-    deps.store.materialize(publicVerifier, verifierDir)
-  }
+  if (methodFileNames.length) deps.store.materialize(deps.store.putTextFiles('method', deps.method.workerFiles, 0o755), methodDir)
+  if (publicVerifier) deps.store.materialize(publicVerifier, verifierDir)
 
-  const sandbox = new Sandbox({
+  const sandbox = (deps.sandbox ?? bwrapBackend).create({
     work: workDir,
     temporaryDirectory: tmpDir,
     readonly: [
@@ -142,6 +101,7 @@ export async function runWorker(
   })
 
   const outcome: { value: WorkerOutcome | null } = { value: null }
+  let retryPrivateRejection = false
   let lastVerified: { candidateRef: string; receipt: VerifierReceipt; receiptRef: string } | null = null
 
   const captureCandidate = () => {
@@ -161,6 +121,7 @@ export async function runWorker(
       deps.store.saveNode(node)
       return node.workerDraftRef
     } catch (cause) {
+      signal.throwIfAborted()
       throw new ToolArgsError([`Could not save the repair draft: ${toErr(cause).message}`])
     }
   }
@@ -170,11 +131,18 @@ export async function runWorker(
     sandboxCommandTool(sandbox, deps.config.commandMs),
     tool(
       'submit',
-      'Freeze the declared Contract outputs under /work and run the authoritative Spec Verifier (reusing an identical passing run_verifier receipt in this session).',
+      node.verifierOrigin === 'planner-spec'
+        ? 'Freeze /work outputs. Reuse an identical passing check, then test a semantic near miss. mutation.path is a delivered relative file, replacement is a distinct basename in /work, violation gives an input and wrong result.'
+        : node.feedback === 'private'
+          ? `Submit /work outputs for private acceptance. Remaining submissions: ${String(remainingSubmissions())}. Use attemptsRemaining after a rejection.`
+          : 'Freeze /work outputs and run the public check. Correct any failures before resubmitting.',
       node.verifierOrigin === 'planner-spec'
         ? SubmitArgs.extend({ mutation: mutationSpec })
         : SubmitArgs,
       async (args, exec) => {
+        if (node.feedback === 'private' && remainingSubmissions() === 0) {
+          throw new ToolArgsError(['Private verification limit reached.'])
+        }
         const candidateRef = captureCandidate()
 
         if (node.feedback === 'private') {
@@ -185,8 +153,11 @@ export async function runWorker(
           delete node.workerDraftRef
           deps.store.saveNode(node)
           const { receipt, receiptRef } = await verifyDelivery(deps, node, candidateRef, p, exec.signal)
-          privateAttempts += 1
-          const attemptsRemaining = Math.max(0, maxPrivateAttempts - privateAttempts)
+          exec.signal.throwIfAborted()
+          if (!receipt.passed && !receipt.executionError) {
+            node.privateRejections = (node.privateRejections ?? 0) + 1
+          }
+          const attemptsRemaining = remainingSubmissions()
           outcome.value = {
             kind: 'submitted',
             deliveryRef: candidateRef,
@@ -195,33 +166,16 @@ export async function runWorker(
           }
           node.receiptRef = receiptRef
           deps.store.saveNode(node)
-          if (!receipt.passed && !receipt.executionError && attemptsRemaining > 0) {
-            return {
-              submitted: false,
-              passed: false,
-              attemptsRemaining,
-              feedback: 'The private root oracle rejected this candidate. Diagnose it against the public requirements and submit a corrected candidate, or report a locally reproduced child defect.',
-            }
+          retryPrivateRejection = !receipt.passed && !receipt.executionError && attemptsRemaining > 0
+          if (retryPrivateRejection) {
+            return { submitted: false, status: 'private-rejected', passed: false, attemptsRemaining, feedback: 'The private root oracle rejected this candidate. Diagnose it against the public requirements and submit a corrected candidate.' }
           }
           exec.concludeTurn()
-          if (receipt.passed) {
-            return { submitted: true, deliveryRef: candidateRef, passed: true }
-          }
+          if (receipt.passed) return { submitted: true, status: 'submitted', deliveryRef: candidateRef, passed: true }
           if (receipt.executionError) {
-            return {
-              submitted: false,
-              passed: false,
-              attemptsRemaining: 0,
-              feedback: 'The private root oracle could not complete verification.',
-            }
+            return { submitted: false, status: 'verifier-error', passed: false, attemptsRemaining: 0, feedback: 'The private root oracle could not complete verification.' }
           }
-          return {
-            submitted: true,
-            deliveryRef: candidateRef,
-            passed: false,
-            attemptsRemaining: 0,
-            feedback: 'The private root oracle rejected this candidate and no revision attempts remain.',
-          }
+          return { submitted: true, status: 'private-rejected', deliveryRef: candidateRef, passed: false, attemptsRemaining: 0, feedback: 'The private root oracle rejected this candidate and no revision attempts remain.' }
         }
 
         const reused =
@@ -229,36 +183,62 @@ export async function runWorker(
             ? lastVerified
             : null
         const { receipt, receiptRef } = reused ?? (await verifyDelivery(deps, node, candidateRef, p, exec.signal))
-        acceptedMutationRef = undefined
+        exec.signal.throwIfAborted()
+        if (!reused) acceptedMutationRef = undefined
         lastVerified = { candidateRef, receipt, receiptRef }
 
         if (!receipt.passed) {
+          acceptedMutationRef = undefined
           const execDetail = receipt.executionError ? ` (${receipt.executionError})` : ''
-          throw new ToolArgsError([
-            `Spec Verifier failed (exit=${String(receipt.exitCode)}, timedOut=${String(receipt.timedOut)})${execDetail}.\n` +
-              `Fix the implementation and retry, or escalate via report_spec_conflict / reopen_upstream / request_split / reopen_child if appropriate.\n` +
-              `STDOUT:\n${commandOutputPreview(receipt.stdout)}\nSTDERR:\n${commandOutputPreview(receipt.stderr)}`,
-          ])
+          const advice = actions.length ? ' Available escalations for demonstrated defects: ' + actions.join(', ') + '.' : ''
+          return {
+            submitted: false,
+            status: receipt.executionError ? 'verifier-error' : 'verifier-rejected',
+            passed: false,
+            receiptRef,
+            exitCode: receipt.exitCode,
+            timedOut: receipt.timedOut,
+            executionError: receipt.executionError ?? null,
+            stdout: commandOutputPreview(receipt.stdout),
+            stderr: commandOutputPreview(receipt.stderr),
+            ...(actions.length ? { availableEscalations: actions } : {}),
+            feedback: `Spec Verifier failed (exit=${String(receipt.exitCode)}, timedOut=${String(receipt.timedOut)})${execDetail}. Inspect the diagnostic and retry after correcting the cause.${advice}`,
+          }
         }
 
         const mutation = 'mutation' in args
           ? await checkMutation(deps, node, p, workDir, candidateRef, receiptRef, mutationSpec.parse(args.mutation), exec.signal)
           : null
-        if (mutation?.accepted) {
+        if (mutation?.status === 'error') {
+          acceptedMutationRef = undefined
+          return {
+            submitted: false,
+            status: 'mutation-error',
+            passed: false,
+            receiptRef,
+            mutation,
+            feedback: `Mutation verifier execution error: ${mutation.executionError}. Inspect the verifier or mutation and retry.`,
+          }
+        }
+        if (mutation?.status === 'accepted') {
           acceptedMutationRef = mutation.mutantReceiptRef
-          throw new ToolArgsError([
-            'Verifier accepted the mutation. Report a genuine gap via report_spec_conflict. ' + JSON.stringify(mutation),
-          ])
+          return {
+            submitted: false,
+            status: 'mutation-accepted',
+            passed: false,
+            receiptRef,
+            mutation,
+            ...(available.has('report_spec_conflict') ? { nextAction: 'report_spec_conflict' } : {}),
+            feedback: 'Verifier accepted the mutation. ' + (available.has('report_spec_conflict')
+              ? 'Report a genuine gap via report_spec_conflict.'
+              : 'Repair limit reached. Test a mutation violating an explicitly enforced contract rule, or verify your implementation against the public contract.'),
+          }
         }
+        acceptedMutationRef = undefined
 
-        outcome.value = {
-          kind: 'submitted',
-          deliveryRef: candidateRef,
-          receiptRef,
-          handoffNote: args.handoffNote,
-        }
+        outcome.value = { kind: 'submitted', deliveryRef: candidateRef, receiptRef, handoffNote: args.handoffNote }
         exec.concludeTurn()
-        return { submitted: true, deliveryRef: candidateRef, passed: true, receiptRef, mutation }
+        return { submitted: true, status: 'submitted', deliveryRef: candidateRef, passed: true, receiptRef, mutation }
       },
     ),
   ]
@@ -267,11 +247,12 @@ export async function runWorker(
     tools.push(
       tool(
         'run_verifier',
-        'Check declared outputs in a separate verifier sandbox. /candidate and /assembled only exist there. Follow the submission requirements after a passing check.',
+        'Check current outputs in a fresh verifier sandbox. Inspect executionError before interpreting a rejection. On pass prepare the required submission without rerunning unchanged checks.',
         z.strictObject({}),
         async (_args, exec) => {
           const candidateRef = captureCandidate()
           const { receipt, receiptRef } = await verifyDelivery(deps, node, candidateRef, p, exec.signal)
+          exec.signal.throwIfAborted()
           acceptedMutationRef = undefined
           lastVerified = { candidateRef, receipt, receiptRef }
           return {
@@ -293,7 +274,7 @@ export async function runWorker(
     tools.push(
       tool(
         'report_spec_conflict',
-        'Escalate concrete evidence that the planner-authored verifier itself is buggy, contradictory, or over-specified.',
+        'Save the draft and request local checker repair. Identify the published rule, exact input, expected and observed result. For a missed mutation escalate immediately so both candidates can be replayed.',
         SpecConflictArgs,
         (args, exec) => {
           const receiptRef = lastVerified && (!lastVerified.receipt.passed || acceptedMutationRef)
@@ -309,13 +290,14 @@ export async function runWorker(
     )
   }
 
-  if (p.mode === 'leaf' && node.depth < deps.config.maxDepth) {
+  if (p.mode === 'leaf' && node.depth < deps.config.maxDepth && !node.discoveredFacts && !node.partitionFallback) {
     tools.push(
       tool(
         'request_split',
-        'Escalate that real sandbox complexity warrants partitioning this leaf into deeper independently verifiable sub-tasks.',
+        'Return to planning only if independent boundaries emerged and there is room for verifier authors, child Workers and integration. Report verified facts and proposed boundaries. Only your report transfers to the new partition.',
         RequestSplitArgs,
         (args, exec) => {
+          checkPartitionCapacity(deps.store, deps.config, node, 2, 'request_split')
           outcome.value = {
             kind: 'request-split',
             diagnostic: args.diagnostic,
@@ -350,8 +332,8 @@ export async function runWorker(
     )
   }
 
-  if (p.mode === 'integrate' && p.children?.length) {
-    const validKeys = new Set(p.children.map((c) => c.key))
+  if (p.mode === 'integrate' && reopenableChildren.length) {
+    const validKeys = new Set(reopenableChildren)
     tools.push(
       tool(
         'reopen_child',
@@ -363,12 +345,6 @@ export async function runWorker(
               `Unknown childKey "${args.childKey}". Valid children: ${[...validKeys].join(', ')}`,
             ])
           }
-          const target = p.children?.find((c) => c.key === args.childKey)
-          if (target && target.revision >= deps.config.maxRevisions) {
-            throw new ToolArgsError([
-              `Child "${args.childKey}" has reached maxRevisions (${String(deps.config.maxRevisions)})`,
-            ])
-          }
           const draftRef = saveDraft(exec.signal)
           outcome.value = { kind: 'reopen-child', childKey: args.childKey, evidence: args.evidence }
           exec.concludeTurn()
@@ -378,9 +354,14 @@ export async function runWorker(
     )
   }
 
+  const available = new Set(tools.map((tool) => tool.name))
+  const actions = [...available].filter((name) => name.startsWith('reopen_') ||
+    name === 'request_split' || name === 'report_spec_conflict')
   const parent = node.parentId === null ? null : deps.store.getNode(node.parentId)
   const assignment = formatWorkerAssignment({
     partitionFiles,
+    reopenableChildren,
+    reopenableUpstreams: p.reopenableUpstreams ?? [],
     consumers: parent
       ? parent.children
           .map((id) => deps.store.getNode(id))
@@ -401,14 +382,19 @@ export async function runWorker(
   })
 
   try {
-    await runTrackedSession(deps.store, deps.runner, {
+    const { sessionId } = await runTrackedSession(deps.store, deps.runner, {
       runId: node.runId,
       nodeId: node.id,
       role: p.mode === 'leaf' ? 'worker-leaf' : 'worker-integrate',
+      parentSessionId: p.ctx.parentSessionId,
       model: deps.config.models.worker,
       config: deps.config,
-      prompt: p.mode === 'leaf' ? workerLeafPrompt : workerIntegratePrompt,
+      prompt: workerPrompt(p.mode, available),
       assignment,
+      // A real rejection permits an in-session correction. If the runner stops,
+      // that verdict still counts as a completed submission.
+      isComplete: (phase) => outcome.value !== null &&
+        (phase === 'stopped' || outcome.value.kind !== 'submitted' || !retryPrivateRejection),
       mounts,
       tools,
       runStarted: p.ctx.runStarted,
@@ -420,7 +406,7 @@ export async function runWorker(
     if (!resolved) {
       throw new Error(`Worker on "${node.key}" ended without calling submit or an escalation tool`)
     }
-    return resolved
+    return { ...resolved, sessionId }
   } finally {
     removeSandboxWorkspace(attemptDir)
   }

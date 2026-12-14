@@ -1,19 +1,25 @@
 import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { z } from 'zod'
 import { boot } from './boot.ts'
 import { partitionFeedback } from './contribution.ts'
 import { SpecTreeEngine, type SpecTreeRunResult } from './engine.ts'
 import { writeSftJsonl } from './export.ts'
 import { readVerifierFiles } from './inputs.ts'
 import { createDshRunner } from './llm.ts'
+import { paretoCandidateSummary } from './pareto.ts'
 import { comparePairedMethodRuns, proposeMethod } from './rsi.ts'
-import { caseDefinition, methodBundle, runConfig } from './schema.ts'
+import { configuredBackend } from './sandbox-exec.ts'
+import { caseDefinition, methodBundle, runConfig, verifierReceipt } from './schema.ts'
 import { Store } from './store.ts'
 import { Transport } from './transport.ts'
 
 function flagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag)
-  return idx >= 0 ? args[idx + 1] : undefined
+  if (idx < 0) return undefined
+  const val = args[idx + 1]
+  if (!val) throw new Error(`Missing value for ${flag}`)
+  return val
 }
 
 async function cmdRun(args: string[]) {
@@ -27,7 +33,7 @@ async function cmdRun(args: string[]) {
     throw new Error(`Invalid --mode "${mode}": expected spec-tree or leaf-only`)
   }
   const outDir = resolve(flagValue(args, '--out') ?? join('runs', `${spec.name}-${mode}-${String(Date.now())}`))
-
+  const sandbox = configuredBackend(flagValue(args, '--exec-bridge'))
   const store = new Store(outDir)
   const config = {
     ...spec.config,
@@ -51,6 +57,7 @@ async function cmdRun(args: string[]) {
       runner: createDshRunner(runtime.ctx, transport),
       config,
       method: spec.method,
+      sandbox,
     })
     const result = await engine.run({
       name: `${spec.name}:${mode}`,
@@ -79,6 +86,8 @@ function printResult(outDir: string, result: SpecTreeRunResult) {
         storeDir: outDir,
         runId: result.runId,
         verdict: result.verdict,
+        ...(result.rootReceipt?.reward !== undefined ? { reward: result.rootReceipt.reward } : {}),
+        ...(result.rootReceipt?.metrics !== undefined ? { metrics: result.rootReceipt.metrics } : {}),
         usage: result.usage,
         nodes: result.nodes.map((n) => ({
           key: n.key,
@@ -99,7 +108,8 @@ function printResult(outDir: string, result: SpecTreeRunResult) {
 
 async function cmdResume(args: string[]) {
   const [storeDir, runId] = args
-  if (!storeDir || !runId) throw new Error('Usage: spec-tree resume <store-dir> <run-id>')
+  if (!storeDir || !runId) throw new Error('Usage: spec-tree resume <store-dir> <run-id> [--exec-bridge <url>]')
+  const sandbox = configuredBackend(flagValue(args, '--exec-bridge'))
   const outDir = resolve(storeDir)
   const store = new Store(outDir)
   try {
@@ -109,7 +119,7 @@ async function cmdResume(args: string[]) {
     const runtime = await boot()
     const transport = new Transport(runtime.ctx, store)
     try {
-      const engine = new SpecTreeEngine({ store, runner: createDshRunner(runtime.ctx, transport), config, method })
+      const engine = new SpecTreeEngine({ store, runner: createDshRunner(runtime.ctx, transport), config, method, sandbox })
       printResult(outDir, await engine.resume(runId))
     } finally {
       transport.dispose()
@@ -127,7 +137,7 @@ function cmdExportSft(args: string[]) {
   }
   const outPath = resolve(flagValue(args, '--out') ?? join(storeDir, `${runId}.sft.jsonl`))
   const eligibleOnly = args.includes('--eligible-only')
-  const store = new Store(resolve(storeDir))
+  const store = Store.openReadOnly(resolve(storeDir))
   try {
     const stats = writeSftJsonl(store, [runId], outPath, { eligibleOnly })
     console.log(JSON.stringify({ outPath, ...stats }, null, 2))
@@ -139,15 +149,19 @@ function cmdExportSft(args: string[]) {
 function cmdInspect(args: string[]) {
   const [storeDir, runId] = args
   if (!storeDir || !runId) throw new Error('Usage: spec-tree inspect <store-dir> <run-id>')
-  const store = new Store(resolve(storeDir))
+  const store = Store.openReadOnly(resolve(storeDir))
   try {
     const run = store.getRun(runId)
     const nodes = store.listNodes(runId)
     const usage = store.runUsage(runId)
+    const rootNode = run.rootNodeId ? nodes.find((n) => n.id === run.rootNodeId) : undefined
+    const rootReceipt = rootNode?.receiptRef ? store.readJson(rootNode.receiptRef, verifierReceipt) : undefined
     console.log(
       JSON.stringify(
         {
           run,
+          ...(rootReceipt?.reward !== undefined ? { reward: rootReceipt.reward } : {}),
+          ...(rootReceipt?.metrics !== undefined ? { metrics: rootReceipt.metrics } : {}),
           usage,
           partitions: partitionFeedback(nodes, store.sessionUsage(runId)),
           nodes: nodes.map((n) => ({
@@ -174,10 +188,31 @@ function cmdInspect(args: string[]) {
 }
 
 async function cmdRsiPropose(args: string[]) {
-  const [storeDir, developmentRun, targetRole, ...additional] = args
-  if (args.length < 3 || (targetRole !== 'worker' && targetRole !== 'planner')) {
-    throw new Error('Usage: spec-tree rsi-propose <store-dir> <development-run> <worker|planner> [more-development-runs...]')
+  const frontierPath = flagValue(args, '--frontier')
+  const pos: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--frontier') {
+      i++
+      continue
+    }
+    pos.push(args[i])
   }
+  const [storeDir, developmentRun, targetRole, ...additional] = pos
+  if (pos.length < 3 || (targetRole !== 'worker' && targetRole !== 'planner')) {
+    throw new Error(
+      'Usage: spec-tree rsi-propose <store-dir> <development-run> <worker|planner> [more-development-runs...] [--frontier <frontier.json>]',
+    )
+  }
+  const rawFrontier = frontierPath ? (JSON.parse(readFileSync(resolve(frontierPath), 'utf8')) as unknown) : undefined
+  const frontier =
+    rawFrontier === undefined
+      ? undefined
+      : Array.isArray(rawFrontier)
+        ? z.array(paretoCandidateSummary).parse(rawFrontier)
+        : z.object({
+          frontier: z.array(paretoCandidateSummary),
+          dominated: z.array(paretoCandidateSummary).default([]),
+        }).transform(({ frontier, dominated }) => [...frontier, ...dominated]).parse(rawFrontier)
   const store = new Store(resolve(storeDir))
   try {
     const run = store.getRun(developmentRun)
@@ -193,6 +228,7 @@ async function cmdRsiPropose(args: string[]) {
         baseMethod,
         runIds: [developmentRun, ...additional],
         targetRole,
+        ...(frontier ? { frontier } : {}),
       })
       const candidateRef = store.putJson(proposal.candidate)
       console.log(
@@ -225,7 +261,7 @@ function cmdRsiEvaluate(args: string[]) {
     const dir = resolve(args[index])
     let store = stores.get(dir)
     if (!store) {
-      store = new Store(dir)
+      store = Store.openReadOnly(dir)
       stores.set(dir, store)
     }
     return { store, runId: args[index + 1] }

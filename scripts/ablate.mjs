@@ -1,7 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { matchesReplay, receiptStatus } from '../src/evidence.ts'
 import { artifactManifest, runConfig } from '../src/schema.ts'
+import { configuredBackend } from '../src/sandbox-exec.ts'
 import { Store } from '../src/store.ts'
 import { verifyDelivery } from '../src/verifier.ts'
 import { rootEvidence } from './evidence.mjs'
@@ -10,9 +11,7 @@ const [directory, runId, output] = process.argv.slice(2)
 if (!directory || !runId || !output) {
   throw new Error('Usage: node scripts/ablate.mjs store run-id new-directory')
 }
-const root = resolve(directory)
-const db = new DatabaseSync(join(root, 'spec-tree.sqlite'), { readOnly: true })
-const source = Object.assign(Object.create(Store.prototype), { root, db })
+const source = Store.openReadOnly(resolve(directory))
 mkdirSync(output, { mode: 0o700 })
 const store = new Store(output)
 try {
@@ -33,21 +32,21 @@ try {
   const files = copy(node.deliveryRef)
   async function judge(candidateRef) {
     const { receipt: trialReceipt, receiptRef } = await verifyDelivery(
-      { store, config },
+      { store, config, sandbox: configuredBackend() },
       node,
       candidateRef,
       { upstreamRefs: {}, inheritedRefs: {} },
       AbortSignal.timeout(config.verifyTimeoutMs),
     )
-    return {
-      receiptRef,
-      candidateRef,
-      exitCode: trialReceipt.exitCode,
-      executionError: trialReceipt.executionError,
-    }
+    return { receipt: trialReceipt, receiptRef }
   }
-  const baseline = await judge(node.deliveryRef)
-  if (baseline.exitCode !== 0 || baseline.executionError) throw new Error('Baseline replay failed')
+  function summarize({ receipt, receiptRef }) {
+    const { candidateRef, passed, reward, exitCode, executionError } = receipt
+    return { receiptRef, candidateRef, passed, reward, exitCode, executionError }
+  }
+  const replay = await judge(node.deliveryRef)
+  if (!matchesReplay(receipt, replay.receipt)) throw new Error('Baseline replay failed')
+  const baseline = summarize(replay)
   const results = []
   for (const child of source.listNodes(runId)) {
     if (!child.parentId || !child.deliveryRef) continue
@@ -66,12 +65,11 @@ try {
     const retained = files.filter((file) => !removed.includes(file))
     const ref = store.putJson({ kind: 'artifact', outputs: retained.map((file) => file.path), files: retained })
     const trial = await judge(ref)
-    const status = trial.executionError ? 'execution-error' : trial.exitCode === 10 ? 'rejected' : 'passed'
-    results.push({ ...row, status, ...trial })
+    results.push({ ...row, status: receiptStatus(trial.receipt), ...summarize(trial) })
   }
   writeFileSync(join(output, 'ablation.json'), JSON.stringify({ runId, baseline, results }, null, 2))
   console.log(results.map(({ key, status }) => ({ key, status })))
 } finally {
   store.close()
-  db.close()
+  source.close()
 }

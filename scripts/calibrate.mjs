@@ -1,5 +1,7 @@
 import { resolve } from 'node:path'
+import { receiptStatus } from '../src/evidence.ts'
 import { artifactManifest } from '../src/schema.ts'
+import { configuredBackend } from '../src/sandbox-exec.ts'
 import { Store } from '../src/store.ts'
 import { runVerifier } from '../src/verifier.ts'
 import { freeze } from './paired.mjs'
@@ -28,6 +30,7 @@ try {
     const candidateRef = store.captureDirectory(resolve(path), spec.outputs, config.maxArtifactBytes)
     const { receipt, receiptRef } = await runVerifier({
       store,
+      sandbox: configuredBackend(),
       spec: { ...spec.verifier, files },
       verifierRef,
       inputsRef,
@@ -38,8 +41,8 @@ try {
       extraReadonly: config.readonly,
       timeoutMs: config.verifyTimeoutMs,
     })
-    console.log(JSON.stringify({ expected, candidateRef, receiptRef, exit: receipt.exitCode }))
-    if (receipt.executionError || receipt.exitCode !== (expected === 'pass' ? 0 : 10)) {
+    console.log(JSON.stringify({ expected, candidateRef, receiptRef, exit: receipt.exitCode, passed: receipt.passed, reward: receipt.reward }))
+    if (receiptStatus(receipt) !== (expected === 'pass' ? 'passed' : 'rejected')) {
       throw new Error(JSON.stringify(receipt))
     }
     observed.add(expected)

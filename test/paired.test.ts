@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -8,9 +8,10 @@ import { auditCycle } from '../scripts/audit-cycle.mjs'
 import { failureKind, fingerprint } from '../scripts/evidence.mjs'
 import { decide, freezeExperiment } from '../scripts/lib/experiment.mjs'
 import { freeze, publish, schedule } from '../scripts/paired.mjs'
-import { summarize } from '../scripts/report.mjs'
+import { report, summarize } from '../scripts/report.mjs'
 import { contribution, partitionFeedback } from '../src/contribution.ts'
 import { SpecTreeEngine } from '../src/engine.ts'
+import { readVerifierFiles } from '../src/inputs.ts'
 import type { SessionRequest, SessionRunner } from '../src/llm.ts'
 import { buildFailureDigest, proposeMethod } from '../src/rsi.ts'
 import { type caseDefinition, methodBundle, type MethodBundle, type RunConfig } from '../src/schema.ts'
@@ -178,6 +179,27 @@ void test('paired protocol freezes offline cases cleanly and divides batchBudget
   const frozenExt = freeze(allowedProto, store, 'https://example.org/v1')
   assert.equal(frozenExt.readonly.length, 1)
   assert.match(frozenExt.readonly[0].digest, /^sha256:/)
+  writeFileSync(join(allowedDir, 'data.txt'), 'no')
+  assert.notEqual(freeze(allowedProto, store, 'https://example.org/v1').readonly[0].digest, frozenExt.readonly[0].digest)
+
+  // Non-UTF-8 verifier files must be rejected via readVerifierFiles
+  const badVerDir = join(dir, 'bad-verifier')
+  mkdirSync(badVerDir)
+  writeFileSync(join(badVerDir, 'verify.py'), Buffer.from([0xff, 0xfe, 0x00]))
+  baseCase.config.readonly = []
+  baseCase.verifier.dir = badVerDir
+  const badVerCase = join(dir, 'bad-ver-case.json')
+  writeFileSync(badVerCase, JSON.stringify(baseCase))
+  const badVerProto = join(dir, 'bad-ver-protocol.json')
+  writeFileSync(
+    badVerProto,
+    JSON.stringify({
+      rounds: 1,
+      method: join(process.cwd(), 'cases/research-method.json'),
+      tasks: [{ family: 'badver', file: badVerCase }],
+    }),
+  )
+  assert.throws(() => freeze(badVerProto, store, 'https://example.org/v1'), /Root verifier file must be UTF-8 text/)
 })
 
 void test('balance order across families and repeat in reverse order', () => {
@@ -231,6 +253,7 @@ void test('paired deltas follow the tree, omit unknown costs and reject missing 
 void test('provider refusal, transport and verifier execution have separate outcomes', () => {
   assert.equal(failureKind('', [{ status: 402 }]), 'provider-quota')
   assert.equal(failureKind('', [{ status: 503 }]), 'transport')
+  assert.equal(failureKind('Role incomplete', [{ status: 503 }, { status: 200 }]), 'execution-error')
   assert.equal(failureKind('Run budget exhausted', []), 'budget')
   assert.equal(failureKind('Root verifier execution failed: timeout', []), 'verifier-error')
 })
@@ -459,7 +482,182 @@ void test('frozen experiment validates cold-start RSI cycle evaluation, promotio
     store.close()
   }
 
-  const audited = auditCycle(liveDir)
+  // Lock liveDir and spec-tree.sqlite read-only to prove auditCycle uses Store.openReadOnly with zero writes.
+  const liveDb = join(liveDir, 'spec-tree.sqlite')
+  chmodSync(liveDb, 0o444)
+  chmodSync(liveDir, 0o555)
+  let audited: ReturnType<typeof auditCycle>
+  try {
+    audited = auditCycle(liveDir)
+    assert.equal(existsSync(liveDb + '-wal'), false)
+    assert.equal(existsSync(liveDb + '-shm'), false)
+  } finally {
+    chmodSync(liveDir, 0o700)
+    chmodSync(liveDb, 0o600)
+  }
   assert.equal(audited.status, 'confirmed')
   assert.equal(audited.records.length, 7)
+})
+
+void test('report.mjs emits self-contained replay summaries without dangling CAS refs and keeps store read-only', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'paired-report-'))
+  const tasksDir = join(dir, 'tasks')
+  const pairedDir = join(dir, 'paired')
+  mkdirSync(join(tasksDir, 'sum', 'inputs'), { recursive: true })
+  mkdirSync(join(tasksDir, 'sum', 'verifier'), { recursive: true })
+  mkdirSync(pairedDir, { recursive: true })
+
+  const dbPath = join(pairedDir, 'spec-tree.sqlite')
+  const objectsDir = join(pairedDir, 'objects')
+  const shaDir = join(objectsDir, 'sha256')
+  t.after(() => {
+    if (existsSync(objectsDir)) chmodSync(objectsDir, 0o700)
+    if (existsSync(shaDir)) chmodSync(shaDir, 0o700)
+    if (existsSync(dbPath)) chmodSync(dbPath, 0o600)
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const baseSmoke = JSON.parse(readFileSync(join(process.cwd(), 'cases/smoke-sum/case.json'), 'utf8')) as ReturnType<
+    typeof caseDefinition.parse
+  >
+  const spec = structuredClone(baseSmoke)
+  spec.name = 'sum-check'
+  spec.config = { ...TEST_CONFIG, maxDepth: 1, maxRevisions: 0 }
+  spec.method = methodBundle.parse(EMPTY_METHOD)
+  spec.inputsDir = 'inputs'
+  spec.verifier.dir = 'verifier'
+  spec.verifier.command = ['/runtime/python3', '/verifier/verify.py']
+  writeFileSync(join(tasksDir, 'sum', 'inputs', 'numbers.json'), '[1, 2]')
+  writeFileSync(
+    join(tasksDir, 'sum', 'verifier', 'verify.py'),
+    "import json, pathlib, sys\nif pathlib.Path('/candidate/answer.txt').read_text().strip() != str(sum(json.loads(pathlib.Path('/input/numbers.json').read_text()))): sys.exit(10)\n",
+  )
+  writeFileSync(join(tasksDir, 'sum', 'case.json'), JSON.stringify(spec))
+  writeFileSync(
+    join(tasksDir, 'method.json'),
+    JSON.stringify({ planner: 'Plan clearly.', worker: 'Check the exact sum.', workerFiles: {} }),
+  )
+  const protocolPath = join(tasksDir, 'protocol.json')
+  writeFileSync(
+    protocolPath,
+    JSON.stringify({
+      rounds: 1,
+      method: 'method.json',
+      tasks: [{ family: 'sum', file: 'sum/case.json' }],
+    }),
+  )
+
+  const store = new Store(pairedDir)
+  try {
+    const manifest = freeze(protocolPath, store, 'https://example.org/v1')
+    const ref = store.putJson(manifest)
+    publish(pairedDir, 'manifest', manifest)
+
+    const arms = []
+    for (const arm of manifest.plan) {
+      const task = manifest.tasks[arm.index]
+      const config = { ...task.spec.config, maxDepth: arm.mode === 'leaf-only' ? 0 : task.spec.config.maxDepth }
+      const verifierFiles = readVerifierFiles(task.spec.verifier.dir, store, config.maxArtifactBytes)
+      const res = await new SpecTreeEngine({
+        store,
+        config,
+        method: task.spec.method,
+        runner: makeMockRunner(async (req, call) => {
+          if (req.role === 'planner-expand') {
+            await call('commit_leaf', { rationale: 'leaf' })
+            return
+          }
+          await call('write_file', { path: '/work/answer.txt', content: arm.mode === 'spec-tree' ? '3' : '0' })
+          await call('submit', { handoffNote: arm.mode })
+        }),
+      }).run({
+        name: `${task.spec.name}:${arm.mode}`,
+        goal: task.spec.goal,
+        outputs: task.spec.outputs,
+        inputsRef: task.inputsRef,
+        rootFeedback: 'private',
+        rootVerifier: {
+          command: task.spec.verifier.command,
+          files: verifierFiles,
+          timeoutMs: task.spec.verifier.timeoutMs,
+        },
+      })
+
+      const reqStmt = store.db.prepare(
+        `INSERT INTO requests(id, runId, sessionId, purpose, provider, model, status, inputTokens, outputTokens, totalTokens, reservedTokens, requestRef, gatewayId, started, ended, error)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      for (const [idx, session] of store.listSessions(res.runId).entries()) {
+        const role = session.role.startsWith('planner-') ? 'planner' : 'worker'
+        const expected = config.models[role]
+        const reqRef = store.putJson({ model: expected.model, reasoning_effort: expected.effort })
+        reqStmt.run(
+          `${res.runId}-req-${String(idx)}`,
+          res.runId,
+          session.id,
+          'work',
+          expected.provider,
+          expected.model,
+          200,
+          10,
+          5,
+          15,
+          20,
+          reqRef,
+          null,
+          session.started,
+          session.ended ?? session.started + 1,
+          null,
+        )
+      }
+
+      arms.push({ ...arm, runId: res.runId, verdict: res.verdict, usage: store.runUsage(res.runId) })
+    }
+    publish(pairedDir, 'status', { ref, arms, complete: true })
+  } finally {
+    store.close()
+  }
+
+  const beforeBlobs = readdirSync(shaDir).sort()
+  const beforeDb = readFileSync(dbPath)
+  assert.equal(existsSync(dbPath + '-wal'), false)
+  assert.equal(existsSync(dbPath + '-shm'), false)
+
+  chmodSync(dbPath, 0o444)
+  chmodSync(shaDir, 0o555)
+  chmodSync(objectsDir, 0o555)
+  try {
+    await report(pairedDir)
+    assert.equal(existsSync(dbPath + '-wal'), false)
+    assert.equal(existsSync(dbPath + '-shm'), false)
+    assert.deepEqual(readdirSync(shaDir).sort(), beforeBlobs)
+    assert.equal(Buffer.compare(readFileSync(dbPath), beforeDb), 0)
+  } finally {
+    chmodSync(objectsDir, 0o700)
+    chmodSync(shaDir, 0o700)
+    chmodSync(dbPath, 0o600)
+  }
+
+  const reportDoc = JSON.parse(readFileSync(join(pairedDir, 'report.json'), 'utf8')) as {
+    complete: boolean
+    records: {
+      mode: string
+      verdict: string
+      receipt: string
+      delivery: string
+      replay: { matched: boolean; passed: boolean; exitCode: number | null; reward?: number }
+    }[]
+  }
+  assert.equal(reportDoc.complete, true)
+  assert.equal(reportDoc.records.length, 2)
+  const treeRec = reportDoc.records.find((r) => r.mode === 'spec-tree')
+  const leafRec = reportDoc.records.find((r) => r.mode === 'leaf-only')
+  assert.ok(treeRec && leafRec)
+  assert.deepEqual(treeRec.replay, { matched: true, passed: true, exitCode: 0 })
+  assert.deepEqual(leafRec.replay, { matched: true, passed: false, exitCode: 10 })
+  for (const rec of reportDoc.records) {
+    assert.equal(typeof rec.replay, 'object')
+    assert.ok(existsSync(join(shaDir, rec.receipt.slice('sha256:'.length))))
+    assert.ok(existsSync(join(shaDir, rec.delivery.slice('sha256:'.length))))
+  }
 })

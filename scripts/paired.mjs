@@ -1,12 +1,12 @@
-import { createHash } from 'node:crypto'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
+import { readVerifierFiles } from '../src/inputs.ts'
 import { Store } from '../src/store.ts'
-import { artifactManifest, budgetSpec, caseDefinition, methodBundle, modelSpec, mountSpec } from '../src/schema.ts'
+import { budgetSpec, caseDefinition, methodBundle, modelSpec, mountSpec } from '../src/schema.ts'
 import { storeVerifierFiles } from '../src/verifier.ts'
-import { failureKind, fingerprint, totalUsage } from './evidence.mjs'
+import { executionBackend, failureKind, fingerprint, hashTree, totalUsage } from './evidence.mjs'
 
 const protocol = z.strictObject({
   rounds: z.int().positive(),
@@ -16,26 +16,6 @@ const protocol = z.strictObject({
   readonly: z.array(mountSpec).default([]),
   tasks: z.array(z.strictObject({ family: z.string().trim().min(1), file: z.string().min(1) })).min(1),
 })
-
-/** @param {string} source */
-function mountFingerprint(source) {
-  const stat = lstatSync(source)
-  if (stat.isFile()) {
-    return fingerprint({ kind: 'file', sha256: createHash('sha256').update(readFileSync(source)).digest('hex') })
-  }
-  if (!stat.isDirectory()) throw new Error('Unsupported readonly mount: ' + source)
-  const gitHead = existsSync(join(source, '.git'))
-    ? execFileSync('git', ['-C', source, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
-    : null
-  const entries = readdirSync(source).sort()
-  return fingerprint({
-    kind: 'dir',
-    dev: stat.dev,
-    mode: stat.mode,
-    ...(entries.length <= 200 ? { entries } : {}),
-    ...(gitHead ? { gitHead } : {}),
-  })
-}
 
 const profileSchema = z.strictObject({ model: modelSpec })
 
@@ -103,27 +83,27 @@ export function freeze(file, store, endpoint = process.env.SINGULARITY_SPIKE_BAS
     spec.inputsDir = resolve(dirname(path), spec.inputsDir)
     spec.verifier.dir = resolve(dirname(path), spec.verifier.dir)
     const inputsRef = store.captureEntireDirectory(spec.inputsDir, config.maxArtifactBytes, 'artifact')
-    const oracle = store.captureEntireDirectory(spec.verifier.dir, config.maxArtifactBytes, 'verifier')
-    const files = Object.fromEntries(
-      store
-        .readJson(oracle, artifactManifest)
-        .files.map(({ path: p, blob }) => [p, store.readBlob(blob).toString('utf8')]),
-    )
-    const verifierRef = storeVerifierFiles(store, { files })
+    const files = readVerifierFiles(spec.verifier.dir, store, config.maxArtifactBytes)
+    const verifierRef = storeVerifierFiles(store, {
+      files,
+      command: spec.verifier.command,
+      timeoutMs: spec.verifier.timeoutMs,
+    })
     return { family, spec, inputsRef, verifierRef }
   })
   for (const key of /** @type {const} */ (['family', 'inputsRef'])) {
     if (new Set(frozen.map((task) => task[key])).size !== tasks.length) throw new Error('Duplicate ' + key)
   }
   const sources = ['src', 'patches'].map((dir) => store.captureEntireDirectory(dir, 10_000_000, 'artifact'))
-  for (const path of ['package.json', 'pnpm-lock.yaml', 'cordis.patch.yml', import.meta.filename]) {
+  for (const path of ['package.json', 'pnpm-lock.yaml', 'cordis.patch.yml', 'scripts/evidence.mjs', import.meta.filename]) {
     sources.push(store.putBlob(readFileSync(path)))
   }
   return {
     tasks: frozen,
     plan,
     sources,
-    readonly: readonly.map((mount) => ({ ...mount, digest: mountFingerprint(mount.source) })),
+    readonly: readonly.map((mount) => ({ ...mount, digest: fingerprint(hashTree(mount.source)) })),
+    backend: executionBackend(),
     node: process.version,
     ...(batchBudget ? { batchBudget } : {}),
     revision: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
@@ -172,7 +152,7 @@ function runPaired(file, dir) {
       )
       const run = store.getRun(parsed.runId)
       const requests = /** @type {{ status: number | null; error: string | null }[]} */ (
-        store.db.prepare('SELECT status, error FROM requests WHERE runId=?').all(parsed.runId)
+        store.db.prepare('SELECT status, error FROM requests WHERE runId=? ORDER BY started, rowid').all(parsed.runId)
       )
       const kind =
         run.verdict === 'error' && parsed.verdict === 'error' && result.status === 1

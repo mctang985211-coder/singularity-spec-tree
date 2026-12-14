@@ -19,7 +19,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['src/**/*.ts'],
+    files: ['src/**/*.ts', 'src/**/*.mjs', 'scripts/**/*.mjs'],
     rules: {
       'max-lines': ['error', { max: 500, skipBlankLines: false, skipComments: false }],
     },

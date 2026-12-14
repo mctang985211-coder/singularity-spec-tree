@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { validateAtifTrajectory } from '../scripts/export-atif.mjs'
 import { complete, messageIdentity, parseDshTrace, traceValidity, unwrapToolError } from '../src/export.ts'
 import { startSession } from '../src/provenance.ts'
 import { buildFailureDigest } from '../src/rsi.ts'
@@ -441,4 +442,93 @@ void test('DSH ToolArgsError prefix does not hide Spec Verifier or mutation fail
   assert.equal(unwrapToolError('Error: invalid arguments: Spec Verifier failed'), 'Spec Verifier failed')
   assert.equal(digest.sessions[0]?.toolSummary.failedVerifiers, 2)
   assert.equal(digest.sessions[0]?.toolSummary.argErrors, 1)
+})
+
+void test('corpus.mjs and export-atif.mjs run cleanly on OS-read-only stores and respect excludedVerifiers', (t) => {
+  const outer = mkdtempSync(join(tmpdir(), 'corpus-ro-'))
+  const storeDir = join(outer, 'store')
+  const dbPath = join(storeDir, 'spec-tree.sqlite')
+  t.after(() => {
+    if (existsSync(storeDir)) chmodSync(storeDir, 0o700)
+    if (existsSync(dbPath)) chmodSync(dbPath, 0o600)
+    rmSync(outer, { recursive: true, force: true })
+  })
+
+  const store = new Store(storeDir)
+  const configRef = store.putJson({
+    models: {
+      planner: { provider: 'mock', model: 'mock-p', effort: 'high', contextTokens: 64_000, outputTokens: 4096, toolCalls: 16, wallMs: 30_000 },
+      worker: { provider: 'mock', model: 'mock-w', effort: 'low', contextTokens: 64_000, outputTokens: 4096, toolCalls: 16, wallMs: 30_000 },
+    },
+    budget: { requests: 20, tokens: 100_000, wallMs: 60_000 },
+    concurrency: 1, maxDepth: 0, maxFanout: 2, maxRevisions: 0, maxArtifactBytes: 1_000_000,
+    commandMs: 5000, verifyTimeoutMs: 5000, network: false, readonly: [], env: {},
+  })
+  const methodRef = store.putJson({ planner: '', worker: '', workerFiles: {} })
+  const vExcluded = store.putTextFiles('verifier', { 'check.sh': 'exit 0\n' }, 0o755)
+  const vKept = store.putTextFiles('verifier', { 'check.sh': 'test -s /candidate/answer\n' }, 0o755)
+
+  function seedRun(family: string, verifierRef: string, inputText: string) {
+    const runId = randomUUID()
+    const inputsRef = store.putTextFiles('artifact', { input: inputText })
+    const deliveryRef = store.putTextFiles('artifact', { answer: inputText })
+    const receiptRef = store.putJson({
+      passed: true, exitCode: 0, timedOut: false, stdout: '', stderr: '', elapsedMs: 1,
+      origin: 'root-oracle', verifierRef, candidateRef: deliveryRef,
+    })
+    store.createRun({ id: runId, name: family, configRef, methodRef })
+    store.saveNode({
+      id: runId, runId, parentId: null, depth: 0, key: 'root', goal: family, outputs: ['answer'], dependsOn: [],
+      inputsRef, interfaceRef: null, verifier: { command: ['/bin/sh', '/verifier/check.sh'], files: { 'check.sh': 'exit 0' }, timeoutMs: 1000 },
+      verifierRef, verifierOrigin: 'root-oracle', feedback: 'private', kind: 'leaf', state: 'passed', revision: 0,
+      children: [], rationale: null, discoveredFacts: null, deliveryRef, receiptRef, handoffNote: 'ok', error: null,
+    })
+    store.setRunRoot(runId, runId)
+    const traceRef = store.putBlob([
+      { type: 'user/message', time: 1_700_000_000_001, data: { content: [{ type: 'text', text: family }] } },
+      { type: 'assistant/message', time: 1_700_000_000_002, data: { message: { content: [{ type: 'tool-call', id: 'c1', name: 'submit', arguments: '{"handoffNote":"ok"}' }] } } },
+      { type: 'tool/result', time: 1_700_000_000_003, data: { message: { toolCallId: 'c1', content: [{ type: 'text', text: JSON.stringify({ submitted: true, status: 'submitted', deliveryRef, passed: true }) }] } } },
+    ].map((e) => JSON.stringify(e)).join('\n'))
+    startSession(store, {
+      id: randomUUID(), runId, nodeId: runId, role: 'worker-leaf', provider: 'mock', model: 'mock-w',
+      tools: [], prompt: 'sys', assignment: family, traceRef, outcome: 'completed', error: null, started: 1, ended: 2,
+    })
+    store.finishRun(runId, 'pass')
+    return { directory: 'store', family, runId }
+  }
+
+  const excludedSrc = seedRun('legacy-delivery', vExcluded, 'a')
+  const keptSrc = seedRun('real-oracle', vKept, 'b')
+  store.close()
+
+  // Lock SQLite file and store directory read-only at OS level so any write fails immediately.
+  chmodSync(dbPath, 0o444)
+  chmodSync(storeDir, 0o555)
+
+  const manifestPath = join(outer, 'manifest.json')
+  const datasetDir = join(outer, 'dataset')
+  writeFileSync(manifestPath, JSON.stringify({ heldOut: [], excludedVerifiers: [vExcluded], sources: [excludedSrc, keptSrc] }))
+  execFileSync(process.execPath, ['scripts/corpus.mjs', manifestPath, datasetDir], { stdio: 'pipe' })
+
+  const card = JSON.parse(readFileSync(join(datasetDir, 'card.json'), 'utf8')) as {
+    excludedVerifiers: string[]
+    counts: Record<string, number>
+    card: { runId: string; excluded?: boolean; reason?: string; added: number }[]
+  }
+  assert.deepEqual(card.excludedVerifiers, [vExcluded])
+  assert.equal(card.counts.trajectories, 1)
+  assert.equal(card.counts.sft, 1)
+  assert.deepEqual(
+    card.card.find((c) => c.runId === excludedSrc.runId),
+    { family: 'legacy-delivery', runId: excludedSrc.runId, excluded: true, reason: 'excluded-verifier', added: 0 },
+  )
+  assert.equal(card.card.find((c) => c.runId === keptSrc.runId)?.added, 1)
+
+  // export-atif.mjs CLI must also read cleanly from the OS-read-only store with zero writes.
+  const atifOut = join(outer, 'atif.json')
+  execFileSync(process.execPath, ['scripts/export-atif.mjs', storeDir, keptSrc.runId, '--out', atifOut], { stdio: 'pipe' })
+  const exported = validateAtifTrajectory(JSON.parse(readFileSync(atifOut, 'utf8')))
+  assert.equal(exported.session_id, keptSrc.runId)
+  assert.equal(existsSync(dbPath + '-wal'), false)
+  assert.equal(existsSync(dbPath + '-shm'), false)
 })

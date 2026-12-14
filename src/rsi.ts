@@ -1,127 +1,22 @@
 import { randomUUID } from 'node:crypto'
-import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import {
-  contribution,
-  emptyToolSummary,
-  partitionFeedback,
-  summarizeSessionTools,
-  type ToolSummary,
-} from './contribution.ts'
+import { ToolArgsError } from '@deepseek-ai/dsh-tools'
+import { buildFailureDigest, developmentBrief } from './digest.ts'
+import { researchContext } from './research-context.ts'
 import { rootEvidence } from './evidence.ts'
-import { parseDshTrace } from './export.ts'
+import { readTextBundle } from './inputs.ts'
 import { runTrackedSession, tool, type SessionRunner } from './llm.ts'
+import { rewardRank, type ParetoCandidateSummary } from './pareto.ts'
 import { researchPrompt } from './prompts.ts'
-import { sessionStarts, type SessionStart } from './provenance.ts'
 import { Sandbox, sandboxCommandTool, sandboxFileTools } from './sandbox.ts'
-import { verifierReceipt, type MethodBundle, type RunConfig } from './schema.ts'
+import { type MethodBundle, type RunConfig } from './schema.ts'
 import type { Store } from './store.ts'
 
-export type { ToolSummary }
-
-export type RunFailureDigest = {
-  runId: string
-  name: string
-  verdict: string
-  error: string | null
-  usage: ReturnType<Store['runUsage']>
-  sessions: (ReturnType<Store['sessionUsage']>[number] & {
-    error: string | null
-    start: SessionStart | null
-    toolSummary: ToolSummary
-  })[]
-  roleCosts: Record<string, { requests: number; committedTokens: number }>
-  nodes: {
-    id: string
-    parentId: string | null
-    dependsOn: string[]
-    goal: string
-    rationale: string | null
-    key: string
-    depth: number
-    kind: string | null
-    state: string
-    revision: number
-    verifierOrigin: string | null
-    error: string | null
-    discoveredFacts: string | null
-    repairEvidence?: string
-    receipt: { passed: boolean; exitCode?: number | null; stderr?: string; stdout?: string } | null
-  }[]
-  deliveries: ReturnType<typeof contribution>
-  partitions: ReturnType<typeof partitionFeedback>
-  passedDescendantsOnRootFailure: number
-}
-
-export function buildFailureDigest(store: Store, runId: string): RunFailureDigest {
-  const run = store.getRun(runId)
-  const nodes = store.listNodes(runId)
-  const nodeById = new Map(nodes.map((n) => [n.id, n]))
-  const starts = sessionStarts(store, runId)
-  const sessionById = new Map(store.listSessions(runId).map((s) => [s.id, s]))
-  const sessions = store.sessionUsage(runId).map((session) => {
-    const row = sessionById.get(session.id)
-    const node = nodeById.get(session.nodeId)
-    const trace = row?.traceRef ? parseDshTrace(store.readBlob(row.traceRef).toString('utf8')) : null
-    return {
-      ...session,
-      error: row?.error ? (node?.feedback === 'private' ? 'Private session failed' : row.error) : null,
-      start: starts.get(session.id) ?? null,
-      toolSummary: trace ? summarizeSessionTools(trace) : emptyToolSummary(),
-    }
-  })
-  const roleCosts: RunFailureDigest['roleCosts'] = {}
-  for (const session of sessions) {
-    const cost = (roleCosts[session.role] ??= { requests: 0, committedTokens: 0 })
-    cost.requests += session.requests
-    cost.committedTokens += session.committedTokens
-  }
-  const privateRoot = nodes.find((node) => node.id === run.rootNodeId)?.feedback === 'private'
-  return {
-    runId,
-    name: run.name,
-    verdict: run.verdict,
-    error: privateRoot && run.error ? 'Private root run failed' : run.error,
-    usage: store.runUsage(runId),
-    sessions,
-    roleCosts,
-    deliveries: contribution(store, nodes),
-    partitions: partitionFeedback(nodes, sessions),
-    nodes: nodes.map((n) => {
-      const rec = n.receiptRef ? store.readJson(n.receiptRef, verifierReceipt) : null
-      return {
-        id: n.id,
-        parentId: n.parentId,
-        dependsOn: n.dependsOn,
-        goal: n.goal,
-        rationale: n.rationale,
-        key: n.key,
-        depth: n.depth,
-        kind: n.kind,
-        state: n.state,
-        revision: n.revision,
-        verifierOrigin: n.verifierOrigin,
-        error: n.feedback === 'private' && n.error ? 'Private task failed' : n.error,
-        discoveredFacts: n.discoveredFacts,
-        repairEvidence: n.repairEvidence,
-        receipt:
-          rec &&
-          (n.feedback === 'private'
-            ? { passed: rec.passed }
-            : {
-                passed: rec.passed,
-                exitCode: rec.exitCode,
-                stdout: rec.stdout.slice(0, 1500),
-                stderr: rec.stderr.slice(0, 1500),
-              }),
-      }
-    }),
-    passedDescendantsOnRootFailure:
-      run.verdict === 'fail' ? nodes.filter((n) => n.depth > 0 && n.state === 'passed').length : 0,
-  }
-}
+export { buildFailureDigest } from './digest.ts'
+export type { RunFailureDigest, ToolSummary } from './digest.ts'
 
 export type MethodEvalSummary = {
   passed: number
@@ -188,7 +83,7 @@ function methodEvidence({ store, runId }: MethodRun) {
   if (!run.rootNodeId || run.ended === null) throw new Error(`Run has not finished: ${runId}`)
   const root = store.getNode(run.rootNodeId)
   const valid = run.verdict === 'pass' || run.verdict === 'fail'
-  if (valid) rootEvidence(store, runId)
+  const receipt = valid ? rootEvidence(store, runId).receipt : null
   return {
     snapshot: {
       config: run.configRef,
@@ -202,6 +97,7 @@ function methodEvidence({ store, runId }: MethodRun) {
       runId,
       methodRef: run.methodRef,
       rootReceiptRef: valid ? root.receiptRef : null,
+      ...(receipt?.reward !== undefined ? { reward: receipt.reward } : {}),
       verdict: valid ? run.verdict : 'incomplete',
       usage: store.runUsage(runId),
       revisions: store.listNodes(runId).reduce((total, node) => total + node.revision, 0),
@@ -258,6 +154,13 @@ export function comparePairedMethodRuns(pairs: readonly { baseline: MethodRun; c
   if (first.baseline.methodRef === first.candidate.methodRef) {
     return { promote: false, reason: 'Baseline and candidate use the same Method reference', evidence }
   }
+  const lowerReward = evidence.find(({ baseline, candidate }) =>
+    baseline.verdict === 'pass' && baseline.reward !== undefined &&
+    (candidate.reward === undefined || rewardRank(candidate.reward) < rewardRank(baseline.reward)),
+  )
+  if (lowerReward) {
+    return { promote: false, reason: 'Accepted root reward regressed or missing for input ' + lowerReward.inputRef, evidence }
+  }
   const summarize = (arm: 'baseline' | 'candidate'): MethodEvalSummary => ({
     passed: evidence.filter((pair) => pair[arm].verdict === 'pass').length,
     total: evidence.length,
@@ -270,21 +173,8 @@ export function comparePairedMethodRuns(pairs: readonly { baseline: MethodRun; c
 }
 
 const SubmitMethodArgs = z.strictObject({
-  summary: z.string().min(1),
+  summary: z.string().trim().min(1),
 })
-
-function readTreeFiles(root: string, prefix = ''): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const name of readdirSync(root).sort()) {
-    const abs = join(root, name)
-    const rel = prefix ? `${prefix}/${name}` : name
-    const st = lstatSync(abs)
-    if (st.isDirectory()) Object.assign(out, readTreeFiles(abs, rel))
-    else if (st.isFile()) out[rel] = readFileSync(abs, 'utf8')
-    else throw new Error(`Invalid Method entry: ${rel}`)
-  }
-  return out
-}
 
 export async function proposeMethod(p: {
   store: Store
@@ -293,17 +183,23 @@ export async function proposeMethod(p: {
   baseMethod: MethodBundle
   runIds: readonly string[]
   targetRole: 'planner' | 'worker'
+  frontier?: readonly ParetoCandidateSummary[]
   signal?: AbortSignal
 }): Promise<{ candidate: MethodBundle; summary: string; runId: string }> {
   if (!p.runIds.length) throw new Error('Method research requires at least one development run')
   if (new Set(p.runIds).size !== p.runIds.length) throw new Error('Repeated development run')
   const baseRef = p.store.putJson(p.baseMethod)
+  const configRef = p.store.putJson(p.config)
   for (const id of p.runIds) {
     const run = p.store.getRun(id)
     if (!run.rootNodeId || run.ended === null) throw new Error(`Expected a finished development run: ${id}`)
     if (run.verdict === 'pass' || run.verdict === 'fail') rootEvidence(p.store, id)
     if (run.methodRef !== baseRef) throw new Error('Development Method mismatch')
+    if (run.configRef !== configRef) throw new Error('Development config mismatch')
   }
+  const { history, comparisons } = researchContext(p.store, p.targetRole, p.runIds, p.frontier)
+  const digests = p.runIds.map((id) => buildFailureDigest(p.store, id))
+  const brief = digests.slice(0, 4).map((digest) => developmentBrief(digest, p.targetRole))
   const model = p.config.models.research ?? p.config.models.planner
   const scratch = join(p.store.root, 'work', `rsi-${randomUUID().slice(0, 8)}`)
   const workDir = join(scratch, 'work')
@@ -321,33 +217,10 @@ export async function proposeMethod(p: {
       p.store.materialize(ref, dest)
     }
   }
-  const digests = p.runIds.map((id) => buildFailureDigest(p.store, id))
   writeFileSync(join(trajDir, 'digests.json'), JSON.stringify(digests, null, 2) + '\n', 'utf8')
-
-  const history = p.store.db
-    .prepare(
-      `
-    SELECT runs.id AS researchId, candidateRef, summary, evaluation, transfer,
-      (SELECT json_group_array(developmentId) FROM research_sources WHERE researchId=runs.id) AS sources
-    FROM proposals
-    JOIN runs ON runs.id=proposals.researchId
-    WHERE runs.name=? AND runs.methodRef=? AND EXISTS (
-      SELECT 1 FROM research_sources s WHERE s.researchId=runs.id
-    ) AND NOT EXISTS (
-      SELECT 1 FROM research_sources s WHERE s.researchId=runs.id
-      AND s.developmentId NOT IN (SELECT value FROM json_each(?))
-    ) ORDER BY runs.started, runs.id
-  `,
-    )
-    .all('rsi-research:' + p.targetRole, baseRef, JSON.stringify(p.runIds))
-    .map((row) => ({
-      researchId: row.researchId,
-      sources: JSON.parse(String(row.sources)) as string[],
-      candidateRef: row.candidateRef,
-      summary: row.summary,
-      evaluation: row.evaluation && (JSON.parse(String(row.evaluation)) as unknown),
-      transfer: row.transfer && (JSON.parse(String(row.transfer)) as unknown),
-    }))
+  if (p.frontier?.length) {
+    writeFileSync(join(trajDir, 'frontier.json'), JSON.stringify(comparisons, null, 2) + '\n', 'utf8')
+  }
   writeFileSync(join(trajDir, 'history.json'), JSON.stringify(history, null, 2))
   const sandbox = new Sandbox({
     work: workDir,
@@ -359,18 +232,38 @@ export async function proposeMethod(p: {
     network: false,
   })
 
-  const summary: { value: string | null } = { value: null }
+  const submission: { value?: { candidate: MethodBundle; summary: string; candidateRef: string } } = {}
   const tools = [
     ...sandboxFileTools(sandbox),
     sandboxCommandTool(sandbox, Math.min(30_000, p.config.commandMs)),
     tool(
       'submit',
-      'Publish the edited /work/candidate directory as the candidate Method.',
+      'Freeze /work/candidate now. Summarize evidence, trigger, action, expected effect and regression risk. Keep the original unchanged if the evidence is insufficient. Correct validation errors in this session.',
       SubmitMethodArgs,
       (args, exec) => {
-        summary.value = args.summary
+        if (submission.value) throw new ToolArgsError(['Method already submitted'])
+        sandbox.assertIdle()
+        let edited: Record<string, string>
+        try {
+          if (!lstatSync(candidateDir).isDirectory()) throw new Error('Expected a candidate directory')
+          edited = readTextBundle(candidateDir, p.store, p.config.maxArtifactBytes, 'method')
+        } catch (cause) {
+          throw new ToolArgsError([String(cause)])
+        }
+        if (!Object.hasOwn(edited, 'METHOD.md')) throw new ToolArgsError(['Missing candidate METHOD.md'])
+        const nextMd = edited['METHOD.md']
+        delete edited['METHOD.md']
+        if (p.targetRole === 'planner' && Object.keys(edited).length > 0) {
+          throw new ToolArgsError(['Planner Method supports METHOD.md only. Move helpers and scratch files outside candidate.'])
+        }
+        const candidate: MethodBundle = p.targetRole === 'planner'
+          ? { ...p.baseMethod, planner: nextMd }
+          : { ...p.baseMethod, worker: nextMd, workerFiles: edited }
+        const candidateRef = p.store.putJson(candidate)
+        exec.signal.throwIfAborted()
+        submission.value = { candidate, summary: args.summary, candidateRef }
         exec.concludeTurn()
-        return { submitted: true }
+        return { submitted: true, unchanged: candidateRef === baseRef, candidateRef }
       },
     ),
   ]
@@ -381,7 +274,7 @@ export async function proposeMethod(p: {
   p.store.createRun({
     id: runId,
     name: `rsi-research:${p.targetRole}`,
-    configRef: p.store.putJson(p.config),
+    configRef,
     methodRef: baseRef,
   })
   try {
@@ -395,37 +288,35 @@ export async function proposeMethod(p: {
       config: p.config,
       runStarted,
       prompt: researchPrompt,
-      assignment: `Target role: ${p.targetRole}\nInspect /method and /trajectories/digests.json, improve /work/candidate${p.targetRole === 'planner' ? ' (edit METHOD.md only; helper files are not mounted for planners)' : ''}, validate any scripts, and call submit({ summary }).`,
+      isComplete: () => submission.value !== undefined,
+      assignment: [
+        `Target role: ${p.targetRole}`,
+        p.targetRole === 'planner'
+          ? 'Built in: compare a leaf with the smallest useful DAG, freeze shared interfaces, enforce a minimum request floor, check syntax, and probe three invalid candidates. Authors can dry-run a verifier with test_verifier on tiny ephemeral witnesses before commit_verifier. A truncated author can force direct delivery before activation. Each author has one output allowance per request. Expansion commits a leaf or partition. Verifier authoring commits a checker. Repair edits the checker through commit_repair and the scheduler reruns the Worker automatically. Planner can read public text and inspect budget. Worker code edits and requests for additional evidence are outside Planner capabilities.'
+          : 'Built in: verify public behavior, test a semantic near miss for child submissions, use bounded private retries, reopen defective dependencies and repair from restored drafts.',
+        `Parent Method: ${baseRef}. Edit /work/candidate/METHOD.md. ${p.targetRole === 'planner' ? 'Planner receives only this file.' : 'Keep only reusable helper files alongside it.'}`,
+        `/method and /work/candidate initially contain identical files: ${JSON.stringify(['METHOD.md', ...Object.keys(currentFiles)])}`,
+        currentMd.trim() ? 'Read /method/METHOD.md before editing.' : 'Cold start: both copies of METHOD.md are empty.',
+        `Development evidence (first ${String(brief.length)} of ${String(digests.length)}, full records in /trajectories/digests.json):`,
+        JSON.stringify(brief),
+        comparisons.length ? 'Compare the same task across Methods in /trajectories/frontier.json. Identify a conditional rule that preserves wins while addressing a loss.' : '',
+        history.length ? 'Read /trajectories/history.json to avoid repeating earlier proposals.' : '/trajectories/history.json is empty.',
+        'Finish via submit with the summary string. The tool snapshots the whole candidate directory.',
+      ].filter(Boolean).join('\n'),
       tools,
       signal: p.signal ? AbortSignal.any([p.signal, deadline]) : deadline,
       beforeDispose: () => sandbox.drain(),
     })
 
-    if (!summary.value) throw new Error('Research session ended without calling submit')
-    if (!lstatSync(candidateDir).isDirectory()) throw new Error('Expected a candidate directory')
-    const edited = readTreeFiles(candidateDir)
-    if (!Object.hasOwn(edited, 'METHOD.md')) throw new Error('Missing candidate METHOD.md')
-    const nextMd = edited['METHOD.md']
-    delete edited['METHOD.md']
-    if (p.targetRole === 'planner' && Object.keys(edited).length > 0) {
-      throw new Error(`Planner Method supports METHOD.md only; unexpected files: ${Object.keys(edited).join(', ')}`)
-    }
-    const candidate: MethodBundle =
-      p.targetRole === 'planner'
-        ? { ...p.baseMethod, planner: nextMd }
-        : { ...p.baseMethod, worker: nextMd, workerFiles: edited }
-    const candidateRef = p.store.putJson(candidate)
-    if (history.some((item) => item.candidateRef === candidateRef)) {
-      throw new Error('Repeated research candidate')
-    }
-    const description = summary.value
+    if (!submission.value) throw new Error('Research session ended without calling submit')
+    const { candidate, candidateRef, summary } = submission.value
     p.store.transact(() => {
       p.store.db
         .prepare('INSERT INTO proposals(researchId,candidateRef,summary) VALUES (?,?,?)')
-        .run(runId, candidateRef, description)
+        .run(runId, candidateRef, summary)
       p.store.finishRun(runId, 'completed')
     })
-    return { candidate, summary: summary.value, runId }
+    return { candidate, summary, runId }
   } catch (cause) {
     p.store.finishRun(runId, 'error', String(cause))
     throw cause

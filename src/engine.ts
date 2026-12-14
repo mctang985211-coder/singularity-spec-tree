@@ -1,23 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { claimRun, reconcileInterruptedRun, releaseRun } from './checkpoint.ts'
 import type { SessionRunner } from './llm.ts'
+import { authorChildVerifiers, planExpansion, repairChildSpec, type RuntimeDeps } from './planner.ts'
+import { bwrapBackend, type SandboxBackend } from './sandbox.ts'
 import {
-  authorChildVerifiers,
-  planExpansion,
-  repairChildSpec,
-  type RuntimeDeps,
-} from './planner.ts'
-import {
-  relPath,
-  topologicalWaves,
-  verifierReceipt,
-  type MethodBundle,
-  type RunConfig,
-  type TaskNode,
-  type VerifierReceipt,
-  type VerifierSpec,
+  createTaskNode, dependencyClosure, topologicalWaves, verifierReceipt,
+  type MethodBundle, type RunConfig, type SessionRole, type TaskNode, type VerifierReceipt, type VerifierSpec,
 } from './schema.ts'
-import type { Store } from './store.ts'
+import { toErr, type Store } from './store.ts'
 import { inheritedKey } from './upstream.ts'
 import { storeVerifierFiles, verifyDelivery } from './verifier.ts'
 import { runWorker } from './worker.ts'
@@ -37,23 +27,26 @@ type ExecutionContext = {
   signal: AbortSignal
   inheritedRefs: Readonly<Record<string, string>>
   reopenableUpstreams?: readonly string[]
+  parentSessionId?: string
 }
 
 type SubtreeResult =
   | { kind: 'done'; node: TaskNode }
-  | { kind: 'reopen-upstream'; fromKey: string; upstreamKey: string; evidence: string }
+  | { kind: 'reopen-upstream'; fromKey: string; upstreamKey: string; evidence: string; sessionId: string }
 
 export class SpecTreeEngine {
   readonly store: Store
   readonly runner: SessionRunner
   readonly config: RunConfig
   readonly method: MethodBundle
+  readonly sandbox: SandboxBackend
 
   constructor(p: RuntimeDeps) {
     this.store = p.store
     this.runner = p.runner
     this.config = p.config
     this.method = p.method
+    this.sandbox = p.sandbox ?? bwrapBackend
   }
 
   private finishDelivery(node: TaskNode, receiptRef: string): SubtreeResult {
@@ -75,45 +68,20 @@ export class SpecTreeEngine {
   }
 
   async run(p: {
-    name: string
-    goal: string
-    outputs: string[]
-    inputsRef: string
-    rootVerifier: VerifierSpec
-    rootFeedback: 'public' | 'private'
-    signal?: AbortSignal
+    name: string; goal: string; outputs: string[]; inputsRef: string
+    rootVerifier: VerifierSpec; rootFeedback: 'public' | 'private'; signal?: AbortSignal
   }): Promise<SpecTreeRunResult> {
     const runId = randomUUID()
     const runStarted = Date.now()
     const configRef = this.store.putJson(this.config)
     const methodRef = this.store.putJson(this.method)
     const verifierRef = storeVerifierFiles(this.store, p.rootVerifier)
-    const rootNode: TaskNode = {
-      id: randomUUID(),
-      runId,
-      parentId: null,
-      depth: 0,
-      key: 'root',
-      goal: p.goal,
-      outputs: p.outputs.map(relPath),
-      dependsOn: [],
-      inputsRef: p.inputsRef,
-      interfaceRef: null,
-      verifier: p.rootVerifier,
-      verifierRef,
-      verifierOrigin: 'root-oracle',
-      feedback: p.rootFeedback,
-      kind: null,
-      state: 'pending',
-      revision: 0,
-      children: [],
-      rationale: null,
-      discoveredFacts: null,
-      deliveryRef: null,
-      receiptRef: null,
-      handoffNote: null,
-      error: null,
-    }
+    const rootNode = createTaskNode({
+      id: randomUUID(), runId, parentId: null, depth: 0, key: 'root', goal: p.goal, outputs: p.outputs,
+      inputsRef: p.inputsRef, interfaceRef: null, verifier: p.rootVerifier, verifierRef,
+      verifierOrigin: 'root-oracle', feedback: p.rootFeedback,
+      ...(p.rootFeedback === 'private' ? { privateRejections: 0 } : {}),
+    })
     this.store.transact(() => {
       this.store.createRun({ id: runId, name: p.name, configRef, methodRef })
       claimRun(this.store, runId)
@@ -139,7 +107,6 @@ export class SpecTreeEngine {
       runAbort.abort(new Error('Tree wall-time budget exhausted'))
     }, this.config.budget.wallMs)
     const signal = upstreamSignal ? AbortSignal.any([upstreamSignal, runAbort.signal]) : runAbort.signal
-
     let error: string | null = null
     try {
       try {
@@ -154,14 +121,10 @@ export class SpecTreeEngine {
         }
       }
       const finalRoot = this.store.getNode(rootNodeId)
-      const rootReceipt = finalRoot.receiptRef
-        ? this.store.readJson(finalRoot.receiptRef, verifierReceipt)
-        : null
+      const rootReceipt = finalRoot.receiptRef ? this.store.readJson(finalRoot.receiptRef, verifierReceipt) : null
       const executionError = rootReceipt?.executionError ?? (rootReceipt?.timedOut ? 'timeout' : null)
       const terminalPass =
-        !executionError &&
-        rootReceipt?.passed === true &&
-        rootReceipt.candidateRef === finalRoot.deliveryRef
+        !executionError && rootReceipt?.passed === true && rootReceipt.candidateRef === finalRoot.deliveryRef
       if (terminalPass && finalRoot.state !== 'passed') {
         finalRoot.state = 'passed'
         finalRoot.error = null
@@ -173,13 +136,8 @@ export class SpecTreeEngine {
         : error ?? (executionError ? `Root verifier execution failed: ${executionError}` : finalRoot.error)
       this.store.finishRun(runId, verdict, runError)
       return {
-        runId,
-        rootNodeId,
-        verdict,
-        rootReceipt,
-        nodes: this.store.listNodes(runId),
-        usage: this.store.runUsage(runId),
-        error: runError,
+        runId, rootNodeId, verdict, rootReceipt,
+        nodes: this.store.listNodes(runId), usage: this.store.runUsage(runId), error: runError,
       }
     } finally {
       clearTimeout(wallTimer)
@@ -187,13 +145,55 @@ export class SpecTreeEngine {
     }
   }
 
+  private latestSessionId(nodeId: string, role: SessionRole): string | undefined {
+    const row = this.store.db
+      .prepare('SELECT id FROM sessions WHERE nodeId=? AND role=? ORDER BY started DESC, rowid DESC LIMIT 1')
+      .get(nodeId, role) as { id: string } | undefined
+    return row?.id
+  }
+
   private async expandNode(
     node: TaskNode,
-    ctx: { runStarted: number; signal: AbortSignal },
-  ): Promise<void> {
+    ctx: { runStarted: number; signal: AbortSignal; parentSessionId?: string },
+  ): Promise<string | undefined> {
     ctx.signal.throwIfAborted()
-    if (!node.partitionDraft) await planExpansion(this, node, ctx)
-    if (node.partitionDraft) await authorChildVerifiers(this, node, node.partitionDraft, ctx)
+    const expandSessionId = !node.partitionDraft
+      ? await planExpansion(this, node, ctx)
+      : this.latestSessionId(node.id, 'planner-expand')
+    if (node.partitionDraft) {
+      await authorChildVerifiers(this, node, node.partitionDraft, {
+        ...ctx,
+        parentSessionId: expandSessionId ?? ctx.parentSessionId,
+      })
+    }
+    return expandSessionId
+  }
+
+  private async settleRestoredRoot(
+    node: TaskNode,
+    upstreamRefs: Record<string, string>,
+    ctx: ExecutionContext,
+  ): Promise<SubtreeResult | null> {
+    if (node.verifierOrigin !== 'root-oracle' || !node.deliveryRef) return null
+    const saved = node.receiptRef ? this.store.readJson(node.receiptRef, verifierReceipt) : null
+    const { receipt, receiptRef } =
+      node.receiptRef && saved && !saved.executionError
+        ? { receipt: saved, receiptRef: node.receiptRef }
+        : await verifyDelivery(this, node, node.deliveryRef, { upstreamRefs, inheritedRefs: ctx.inheritedRefs }, ctx.signal)
+    if (node.feedback === 'public' || receipt.passed || receipt.executionError) {
+      return this.finishDelivery(node, receiptRef)
+    }
+    // A restored receipt already consumed its attempt; a new verification of an interrupted submission consumes it now.
+    if (!saved || saved.executionError) node.privateRejections = (node.privateRejections ?? 0) + 1
+    else node.privateRejections = Math.max(node.privateRejections ?? 0, 1)
+    if (node.privateRejections > this.config.maxRevisions) return this.finishDelivery(node, receiptRef)
+    node.workerDraftRef ??= node.deliveryRef
+    node.repairEvidence = 'The private root oracle rejected the restored candidate. Diagnose it against the public requirements.'
+    node.deliveryRef = null
+    node.receiptRef = null
+    node.handoffNote = null
+    this.store.saveNode(node)
+    return null
   }
 
   private async executeSubtree(
@@ -201,63 +201,48 @@ export class SpecTreeEngine {
     upstreamRefs: Record<string, string>,
     ctx: ExecutionContext,
   ): Promise<SubtreeResult> {
+    let causeSessionId = ctx.parentSessionId
+    let expandSessionId = this.latestSessionId(nodeId, 'planner-expand')
+    const childCauses = new Map<string, string>()
     for (;;) {
       ctx.signal.throwIfAborted()
       const node = this.store.getNode(nodeId)
       if (node.state === 'passed') return { kind: 'done', node }
-      if (node.verifierOrigin === 'root-oracle' && node.deliveryRef) {
-        const saved = node.receiptRef ? this.store.readJson(node.receiptRef, verifierReceipt) : null
-        const { receipt, receiptRef } =
-          node.receiptRef && saved && !saved.executionError
-            ? { receipt: saved, receiptRef: node.receiptRef }
-            : await verifyDelivery(
-                this,
-                node,
-                node.deliveryRef,
-                { upstreamRefs, inheritedRefs: ctx.inheritedRefs },
-                ctx.signal,
-              )
-        if (node.feedback === 'public' || receipt.passed || receipt.executionError) {
-          return this.finishDelivery(node, receiptRef)
-        }
-        node.workerDraftRef ??= node.deliveryRef
-        node.repairEvidence = 'The private root oracle rejected the restored candidate. Diagnose it against the public requirements.'
-        node.deliveryRef = null
-        node.receiptRef = null
-        node.handoffNote = null
-        this.store.saveNode(node)
-      }
+      const restored = await this.settleRestoredRoot(node, upstreamRefs, ctx)
+      if (restored) return restored
       if (node.pendingConflict) {
         if (!node.parentId) throw new Error('Root node cannot raise spec_conflict')
         const { evidence, suggestedFix } = node.pendingConflict
-        this.store.saveNode(await repairChildSpec(this, {
-          parentId: node.parentId,
-          childId: node.id,
-          reason: 'spec_conflict',
-          evidence,
-          suggestedFix,
-          runStarted: ctx.runStarted,
-          signal: ctx.signal,
-        }))
+        const triggerSessionId =
+          causeSessionId ?? this.latestSessionId(node.id, 'worker-leaf') ?? this.latestSessionId(node.id, 'worker-integrate')
+        const repaired = await repairChildSpec(this, {
+          parentId: node.parentId, childId: node.id, reason: 'spec_conflict',
+          evidence, suggestedFix, runStarted: ctx.runStarted, signal: ctx.signal, parentSessionId: triggerSessionId,
+        })
+        this.store.saveNode(repaired.child)
+        causeSessionId = repaired.sessionId
         continue
       }
-      if (!node.kind) await this.expandNode(node, ctx)
+      if (!node.kind) {
+        const expanded = await this.expandNode(node, { ...ctx, parentSessionId: causeSessionId })
+        if (expanded) {
+          expandSessionId = expanded
+          causeSessionId = expanded
+        }
+      }
+      const activeCause = causeSessionId ?? expandSessionId
       const children = node.kind === 'composite'
-        ? await this.executeChildren(node, upstreamRefs, ctx)
+        ? await this.executeChildren(node, upstreamRefs, { ...ctx, parentSessionId: activeCause }, childCauses)
         : []
       if (!children) continue
 
       const outcome = await runWorker(this, {
-        node,
-        mode: node.kind === 'composite' ? 'integrate' : 'leaf',
-        upstreamRefs,
-        inheritedRefs: ctx.inheritedRefs,
-        reopenableUpstreams: ctx.reopenableUpstreams,
-        children,
-        ctx,
+        node, mode: node.kind === 'composite' ? 'integrate' : 'leaf', upstreamRefs,
+        inheritedRefs: ctx.inheritedRefs, reopenableUpstreams: ctx.reopenableUpstreams, children,
+        ctx: { ...ctx, parentSessionId: activeCause },
       })
 
-      if (outcome.kind === 'spec-conflict') continue
+      if (outcome.kind === 'spec-conflict') { causeSessionId = outcome.sessionId; continue }
       if (outcome.kind === 'submitted') {
         delete node.workerDraftRef
         node.deliveryRef = outcome.deliveryRef
@@ -265,32 +250,26 @@ export class SpecTreeEngine {
         return this.finishDelivery(node, outcome.receiptRef)
       }
       if (node.verifierOrigin === 'root-oracle' && node.deliveryRef) {
-        node.deliveryRef = null
-        node.receiptRef = null
-        node.handoffNote = null
+        node.deliveryRef = null; node.receiptRef = null; node.handoffNote = null
         this.store.saveNode(node)
       }
       if (outcome.kind === 'reopen-upstream') {
-        node.state = 'expanded'
-        node.deliveryRef = null
-        node.receiptRef = null
+        node.state = 'expanded'; node.deliveryRef = null; node.receiptRef = null
         this.store.saveNode(node)
-        return {
-          kind: 'reopen-upstream',
-          fromKey: node.key,
-          upstreamKey: outcome.upstreamKey,
-          evidence: outcome.evidence,
-        }
+        return { kind: 'reopen-upstream', fromKey: node.key, upstreamKey: outcome.upstreamKey, evidence: outcome.evidence, sessionId: outcome.sessionId }
       }
       if (outcome.kind === 'request-split') {
         delete node.workerDraftRef
         node.discoveredFacts = `${outcome.diagnostic}\n${outcome.discoveredFacts}`
-        node.kind = null
-        node.state = 'pending'
+        node.kind = null; node.state = 'pending'
         this.store.saveNode(node)
+        causeSessionId = outcome.sessionId
         continue
       }
-      await this.reopenSibling(node, children, outcome.childKey, 'reopen_child', outcome.evidence, ctx)
+      const { repairSessionId, invalidated } = await this.reopenSibling(
+        node, children, outcome.childKey, 'reopen_child', outcome.evidence, { ...ctx, parentSessionId: outcome.sessionId },
+      )
+      for (const key of invalidated) childCauses.set(key, repairSessionId)
     }
   }
 
@@ -298,15 +277,14 @@ export class SpecTreeEngine {
     node: TaskNode,
     upstreamRefs: Record<string, string>,
     ctx: ExecutionContext,
+    childCauses: Map<string, string>,
   ): Promise<TaskNode[] | null> {
     const childNodes = node.children.map((id) => this.store.getNode(id))
     const childByKey = new Map(childNodes.map((c) => [c.key, c]))
     topologicalWaves(childNodes)
 
     const childInheritedRefs = { ...ctx.inheritedRefs }
-    for (const [key, ref] of Object.entries(upstreamRefs)) {
-      childInheritedRefs[inheritedKey(node.depth, key)] = ref
-    }
+    for (const [key, ref] of Object.entries(upstreamRefs)) childInheritedRefs[inheritedKey(node.depth, key)] = ref
 
     const completed = new Map<string, TaskNode>()
     const pending = new Set<string>()
@@ -315,22 +293,21 @@ export class SpecTreeEngine {
       else pending.add(child.key)
     }
 
-    const inFlight = new Map<string, Promise<void>>()
-    const siblings = new AbortController()
-    const signal = AbortSignal.any([ctx.signal, siblings.signal])
+    const inFlight = new Map<string, { task: Promise<void>; abort: AbortController }>()
+    const abortAll = (reason: Error) => { for (const entry of inFlight.values()) entry.abort.abort(reason) }
+    const abortKeys = (keys: ReadonlySet<string>, reason: Error) => {
+      for (const [key, entry] of inFlight) if (keys.has(key)) entry.abort.abort(reason)
+    }
     const state: {
-      reopen: Extract<SubtreeResult, { kind: 'reopen-upstream' }> | null
+      reopens: Extract<SubtreeResult, { kind: 'reopen-upstream' }>[]
       failure: Error | null
       failedMsg: string | null
-    } = { reopen: null, failure: null, failedMsg: null }
-    const aborted = () => state.reopen !== null || state.failure !== null
+    } = { reopens: [], failure: null, failedMsg: null }
+    const aborted = () => state.reopens.length > 0 || state.failure !== null
 
     const launchReady = () => {
       const ready = [...pending]
-        .filter((key) => {
-          const child = childByKey.get(key)
-          return child ? child.dependsOn.every((dep) => completed.has(dep)) : false
-        })
+        .filter((key) => childByKey.get(key)?.dependsOn.every((dep) => completed.has(dep)) ?? false)
         .sort()
       for (const key of ready) {
         if (aborted() || inFlight.size >= this.config.concurrency) break
@@ -347,54 +324,57 @@ export class SpecTreeEngine {
             reopenableUpstreams.push(dep)
           }
         }
+        const childAbort = new AbortController()
         const task = this.executeSubtree(child.id, childUpstreams, {
-          ...ctx,
-          signal,
-          inheritedRefs: childInheritedRefs,
-          reopenableUpstreams,
+          ...ctx, signal: AbortSignal.any([ctx.signal, childAbort.signal]), inheritedRefs: childInheritedRefs,
+          reopenableUpstreams, parentSessionId: childCauses.get(child.key) ?? ctx.parentSessionId,
         })
           .then((res) => {
             if (res.kind === 'reopen-upstream') {
-              if (!aborted()) {
-                state.reopen = res
-                siblings.abort(new Error(`Sibling "${res.fromKey}" requested upstream reopen`))
+              if (!state.failure) {
+                if (!state.reopens.some((entry) => entry.upstreamKey === res.upstreamKey)) state.reopens.push(res)
+                abortKeys(dependencyClosure(childNodes, res.upstreamKey), new Error(`Sibling "${res.fromKey}" requested upstream reopen`))
               }
               return
             }
             if (res.node.state !== 'passed' || !res.node.deliveryRef) {
-              if (!aborted()) {
+              if (!state.failure && !childAbort.signal.aborted) {
                 state.failedMsg = `Child "${res.node.key}" failed: ${res.node.error ?? 'unknown error'}`
                 state.failure = new Error(state.failedMsg)
-                siblings.abort(state.failure)
+                abortAll(state.failure)
               }
               return
             }
             completed.set(res.node.key, res.node)
           })
           .catch((cause: unknown) => {
-            if (!aborted()) {
-              state.failure = cause instanceof Error ? cause : new Error(String(cause))
-              siblings.abort(state.failure)
+            if (!state.failure && !childAbort.signal.aborted) {
+              state.failure = toErr(cause)
+              abortAll(ctx.signal.aborted ? toErr(ctx.signal.reason) : new Error('Parallel sibling failed', { cause: state.failure }))
             }
           })
-          .finally(() => {
-            inFlight.delete(key)
-          })
-        inFlight.set(key, task)
+          .finally(() => { inFlight.delete(key) })
+        inFlight.set(key, { task, abort: childAbort })
       }
     }
 
-    while (pending.size > 0 || inFlight.size > 0) {
-      ctx.signal.throwIfAborted()
-      if (!aborted()) launchReady()
-      if (aborted()) break
-      if (inFlight.size === 0) {
-        if (pending.size > 0) throw new Error('Deadlocked child dependency graph')
-        break
+    try {
+      while (pending.size > 0 || inFlight.size > 0) {
+        ctx.signal.throwIfAborted()
+        if (!aborted()) launchReady()
+        if (aborted()) break
+        if (inFlight.size === 0) {
+          if (pending.size > 0) throw new Error('Deadlocked child dependency graph')
+          break
+        }
+        await Promise.race([...inFlight.values()].map((entry) => entry.task))
       }
-      await Promise.race(inFlight.values())
+    } catch (cause) {
+      abortAll(toErr(cause))
+      throw cause
+    } finally {
+      if (inFlight.size > 0) await Promise.allSettled([...inFlight.values()].map((entry) => entry.task))
     }
-    if (inFlight.size > 0) await Promise.allSettled(inFlight.values())
 
     if (state.failure) {
       if (state.failedMsg) {
@@ -404,20 +384,24 @@ export class SpecTreeEngine {
       }
       throw state.failure
     }
+    ctx.signal.throwIfAborted()
 
-    const refreshedChildren = node.children.map((id) => this.store.getNode(id))
-    if (state.reopen) {
-      await this.reopenSibling(
-        node,
-        refreshedChildren,
-        state.reopen.upstreamKey,
-        'reopen_upstream',
-        `[Reported by downstream sibling "${state.reopen.fromKey}"]\n${state.reopen.evidence}`,
-        ctx,
-      )
+    if (state.reopens.length) {
+      for (const reopen of state.reopens) {
+        ctx.signal.throwIfAborted()
+        const currentChildren = node.children.map((id) => this.store.getNode(id))
+        const target = currentChildren.find((c) => c.key === reopen.upstreamKey)
+        if (!target || target.state !== 'passed') continue
+        const { repairSessionId, invalidated } = await this.reopenSibling(
+          node, currentChildren, reopen.upstreamKey, 'reopen_upstream',
+          `[Reported by downstream sibling "${reopen.fromKey}"]\n${reopen.evidence}`,
+          { ...ctx, parentSessionId: reopen.sessionId },
+        )
+        for (const key of invalidated) childCauses.set(key, repairSessionId)
+      }
       return null
     }
-    return refreshedChildren
+    return node.children.map((id) => this.store.getNode(id))
   }
 
   private async reopenSibling(
@@ -426,46 +410,30 @@ export class SpecTreeEngine {
     targetKey: string,
     reason: 'reopen_child' | 'reopen_upstream',
     evidence: string,
-    ctx: { runStarted: number; signal: AbortSignal },
-  ): Promise<void> {
+    ctx: { runStarted: number; signal: AbortSignal; parentSessionId?: string },
+  ): Promise<{ repairSessionId: string; invalidated: Set<string> }> {
     const target = children.find((c) => c.key === targetKey)
     if (!target) throw new Error(`Unknown childKey in ${reason}: ${targetKey}`)
-    const repaired = await repairChildSpec(this, {
-      parentId: parent.id,
-      childId: target.id,
-      reason,
-      evidence,
-      runStarted: ctx.runStarted,
-      signal: ctx.signal,
+    const { child: repaired, sessionId: repairSessionId } = await repairChildSpec(this, {
+      parentId: parent.id, childId: target.id, reason, evidence,
+      runStarted: ctx.runStarted, signal: ctx.signal, parentSessionId: ctx.parentSessionId,
     })
-    const dirty = new Set<string>([target.key])
-    let grew = true
-    while (grew) {
-      grew = false
-      for (const c of children) {
-        if (!dirty.has(c.key) && c.dependsOn.some((d) => dirty.has(d))) {
-          dirty.add(c.key)
-          grew = true
-        }
-      }
-    }
+    const dirty = dependencyClosure(children, target.key)
     this.store.transact(() => {
       this.store.saveNode(repaired)
       for (const child of children) {
         if (dirty.has(child.key) && child.key !== target.key) this.invalidateSubtree(child.id)
       }
     })
+    return { repairSessionId, invalidated: dirty }
   }
 
   private invalidateSubtree(nodeId: string): void {
     const node = this.store.getNode(nodeId)
     if (!node.workerDraftRef && node.deliveryRef) node.workerDraftRef = node.deliveryRef
     node.state = node.kind ? 'expanded' : 'pending'
-    node.deliveryRef = null
-    node.receiptRef = null
-    node.handoffNote = null
+    node.deliveryRef = null; node.receiptRef = null; node.handoffNote = null; node.error = null
     delete node.pendingConflict
-    node.error = null
     this.store.saveNode(node)
     for (const childId of node.children) this.invalidateSubtree(childId)
   }

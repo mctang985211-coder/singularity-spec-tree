@@ -1,73 +1,73 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { exportRunTrajectories, unwrapToolError } from '../src/export.ts'
+import { matchesReplay } from '../src/evidence.ts'
+import { exportRunTrajectories } from '../src/export.ts'
+import { configuredBackend } from '../src/sandbox-exec.ts'
+import { artifactManifest } from '../src/schema.ts'
 import { Store } from '../src/store.ts'
+import { classifyMessages, readRunTraces } from '../src/trace.ts'
 import { verifyDelivery } from '../src/verifier.ts'
-import { failureKind, fingerprint, rootEvidence } from './evidence.mjs'
+import { executionBackend, failureKind, fingerprint, hashTree, rootEvidence } from './evidence.mjs'
 import { publish, schedule } from './paired.mjs'
+/** @import { ParsedToolResult, ParsedTrace, SftMessage } from '../src/trace.ts' */
 
 /**
- * Compute Milestone A verification/recovery metrics from recorded session traces.
- * @param {readonly { nodeId: string; messages: readonly any[] }[]} rows
+ * @param {{ sessionId?: string; messages: readonly SftMessage[] }} row
+ * @param {ReadonlyMap<string, ParsedTrace>} [traces]
+ * @returns {ParsedToolResult[]}
+ */
+function rowToolResults(row, traces) {
+  const trace = row.sessionId ? traces?.get(row.sessionId) : undefined
+  return trace ? [...trace.toolResults.values()] : classifyMessages(row.messages)
+}
+
+/**
+ * Compute verification/recovery metrics from recorded session traces using unified src/trace.ts attribution.
+ * @param {readonly { sessionId?: string; nodeId: string; messages: readonly SftMessage[] }[]} rows
  * @param {string} rootNodeId
  * @param {string} verdict
+ * @param {ReadonlyMap<string, ParsedTrace>} [traces]
  */
-export function extractMetrics(rows, rootNodeId, verdict) {
-  let mutationChecks = 0
+export function extractMetrics(rows, rootNodeId, verdict, traces) {
   let mutationAccepted = 0
+  let mutationRejected = 0
+  let mutationErrors = 0
   let dualReplayRepairs = 0
   let specConflicts = 0
   let reopenChild = 0
   let reopenUpstream = 0
   let requestSplit = 0
   let rootRejects = 0
+
   for (const row of rows) {
-    const calls = new Map()
-    for (const msg of row.messages) {
-      if (msg.role === 'assistant') {
-        for (const call of msg.tool_calls ?? []) {
-          const name = call.function?.name
-          calls.set(call.id, name)
-          if (name === 'report_spec_conflict') specConflicts++
-          else if (name === 'reopen_child') reopenChild++
-          else if (name === 'reopen_upstream') reopenUpstream++
-          else if (name === 'request_split') requestSplit++
-        }
-        continue
+    for (const res of rowToolResults(row, traces)) {
+      if (res.submitOutcome) {
+        if (row.nodeId === rootNodeId && res.submitOutcome.status === 'private-rejected') rootRejects++
+        const mut = row.nodeId !== rootNodeId ? res.submitOutcome.mutation : undefined
+        if (mut?.status === 'accepted') mutationAccepted++
+        else if (mut?.status === 'rejected') mutationRejected++
+        else if (mut?.status === 'error') mutationErrors++
       }
-      if (msg.role !== 'tool') continue
-      const name = calls.get(msg.tool_call_id)
-      if (name === 'submit' && unwrapToolError(msg.content).startsWith('Verifier accepted the mutation')) {
-        mutationChecks++
-        mutationAccepted++
-        continue
+      if (res.escalationOutcome?.accepted) {
+        const kind = res.escalationOutcome.kind
+        if (kind === 'report_spec_conflict') specConflicts++
+        else if (kind === 'reopen_child') reopenChild++
+        else if (kind === 'reopen_upstream') reopenUpstream++
+        else if (kind === 'request_split') requestSplit++
       }
-      let parsed
-      try {
-        parsed = JSON.parse(msg.content)
-      } catch {
-        continue
-      }
-      if (!parsed || typeof parsed !== 'object') continue
-      if (name === 'submit') {
-        if (row.nodeId === rootNodeId && parsed.submitted === false && parsed.passed === false) {
-          rootRejects++
-        }
-        if (row.nodeId !== rootNodeId && 'mutation' in parsed && parsed.mutation) {
-          mutationChecks++
-        }
-      } else if (name === 'commit_repair' && 'mutationReplayRef' in parsed) {
-        dualReplayRepairs++
-      }
+      if (res.repairOutcome?.accepted && res.repairOutcome.mutationReplayRef) dualReplayRepairs++
     }
   }
-  const mutationRejected = Math.max(0, mutationChecks - mutationAccepted)
+
+  const mutationChecks = mutationAccepted + mutationRejected
   const rootRecoveries = rootRejects > 0 && verdict === 'pass' ? 1 : 0
   return {
     mutationChecks,
     mutationAccepted,
     mutationRejected,
+    mutationErrors,
     dualReplayRepairs,
     specConflicts,
     reopenChild,
@@ -80,7 +80,7 @@ export function extractMetrics(rows, rootNodeId, verdict) {
 
 /**
  * Summarize paired Spec-Tree vs leaf-only outcomes per round and task family.
- * @param {readonly { family: string; round: number; mode: string; runId?: string; verdict: string; elapsedMs: number; root?: string | null; usage: { knownTokens: number; unknownRequests: number }; metrics?: ReturnType<typeof extractMetrics> }[]} arms
+ * @param {readonly { family: string; round: number; mode: string; runId?: string; verdict: string; elapsedMs: number; root?: string | null; usage: { knownTokens: number; unknownRequests: number }; metrics?: Omit<ReturnType<typeof extractMetrics>, 'mutationErrors'> & { mutationErrors?: number } }[]} arms
  */
 export function summarize(arms) {
   const pairs = []
@@ -107,6 +107,7 @@ export function summarize(arms) {
       decomposed: tree.root === 'composite',
       mutationChecks: tree.metrics?.mutationChecks ?? 0,
       mutationAccepted: tree.metrics?.mutationAccepted ?? 0,
+      mutationErrors: tree.metrics?.mutationErrors ?? 0,
       dualReplayRepairs: tree.metrics?.dualReplayRepairs ?? 0,
       treeRootRejects: tree.metrics?.rootRejects ?? 0,
       treeRootRecoveries: tree.metrics?.rootRecoveries ?? 0,
@@ -121,12 +122,14 @@ export function summarize(arms) {
     passRateDelta: trials.reduce((sum, p) => sum + p.passDelta, 0) / trials.length,
     mutationChecks: trials.reduce((sum, p) => sum + p.mutationChecks, 0),
     mutationAccepted: trials.reduce((sum, p) => sum + p.mutationAccepted, 0),
+    mutationErrors: trials.reduce((sum, p) => sum + p.mutationErrors, 0),
     dualReplayRepairs: trials.reduce((sum, p) => sum + p.dualReplayRepairs, 0),
     rootRejects: trials.reduce((sum, p) => sum + p.treeRootRejects + p.leafRootRejects, 0),
     rootRecoveries: trials.reduce((sum, p) => sum + p.treeRootRecoveries + p.leafRootRecoveries, 0),
   }))
   const mutationChecks = pairs.reduce((sum, p) => sum + p.mutationChecks, 0)
   const mutationAccepted = pairs.reduce((sum, p) => sum + p.mutationAccepted, 0)
+  const mutationErrors = pairs.reduce((sum, p) => sum + p.mutationErrors, 0)
   const rootRejects = pairs.reduce((sum, p) => sum + p.treeRootRejects + p.leafRootRejects, 0)
   const rootRecoveries = pairs.reduce((sum, p) => sum + p.treeRootRecoveries + p.leafRootRecoveries, 0)
   return {
@@ -137,12 +140,20 @@ export function summarize(arms) {
     ties: pairs.filter((p) => !p.passDelta).length,
     mutationChecks,
     mutationAccepted,
+    mutationErrors,
     mutationCatchRate: mutationChecks ? (mutationChecks - mutationAccepted) / mutationChecks : null,
     dualReplayRepairs: pairs.reduce((sum, p) => sum + p.dualReplayRepairs, 0),
     rootRejects,
     rootRecoveries,
     rootRecoveryRate: rootRejects ? rootRecoveries / rootRejects : null,
   }
+}
+
+/** @param {Store} source @param {Store} dest @param {string} ref */
+function copyArtifact(source, dest, ref) {
+  const manifest = source.readJson(ref, artifactManifest)
+  for (const file of manifest.files) dest.putBlob(source.readBlob(file.blob))
+  dest.putBlob(source.readBlob(ref))
 }
 
 /** @param {Store} store @param {any} task @param {any} arm */
@@ -171,7 +182,7 @@ async function audit(store, task, arm) {
   store.readBlob(run.methodRef)
   const sessions = store.listSessions(runId)
   const requests = /** @type {{ status: number | null; error: string | null; requestRef: string; sessionId: string }[]} */ (
-    store.db.prepare('SELECT status, error, requestRef, sessionId FROM requests WHERE runId=? ORDER BY started').all(runId)
+    store.db.prepare('SELECT status, error, requestRef, sessionId FROM requests WHERE runId=? ORDER BY started, rowid').all(runId)
   )
   for (const request of requests) {
     const session = sessions.find((s) => s.id === request.sessionId)
@@ -207,25 +218,38 @@ async function audit(store, task, arm) {
     elapsedMs: run.ended - run.started,
     root: root.kind,
   }
-  const rows = exportRunTrajectories(store, runId)
-  const metrics = extractMetrics(rows, root.id, run.verdict)
+  const traces = readRunTraces(store, runId)
+  const rows = exportRunTrajectories(store, runId, { traces })
+  const metrics = extractMetrics(rows, root.id, run.verdict, traces)
+  if (root.privateRejections !== undefined) {
+    metrics.rootRejects = root.privateRejections
+    metrics.rootRecoveries = root.privateRejections > 0 && run.verdict === 'pass' ? 1 : 0
+  }
   if (run.verdict === 'error') return { ...base, failure: failureKind(run.error, requests), metrics }
   const { receipt } = rootEvidence(store, runId)
   if (!root.deliveryRef) throw new Error('Missing root delivery: ' + runId)
-  const replay = await verifyDelivery(
-    { store, config },
-    root,
-    root.deliveryRef,
-    { upstreamRefs: {}, inheritedRefs: {} },
-    AbortSignal.timeout(config.verifyTimeoutMs),
-  )
-  if (
-    replay.receipt.executionError ||
-    replay.receipt.exitCode !== receipt.exitCode ||
-    replay.receipt.passed !== receipt.passed
-  ) {
-    throw new Error('Root replay disagrees: ' + runId)
+
+  const replayDir = mkdtempSync(join(tmpdir(), 'spec-tree-replay-'))
+  const replayStore = new Store(replayDir)
+  let replay
+  try {
+    copyArtifact(store, replayStore, root.inputsRef)
+    if (root.verifierRef) copyArtifact(store, replayStore, root.verifierRef)
+    if (root.interfaceRef) copyArtifact(store, replayStore, root.interfaceRef)
+    copyArtifact(store, replayStore, root.deliveryRef)
+    replay = await verifyDelivery(
+      { store: replayStore, config, sandbox: configuredBackend() },
+      root,
+      root.deliveryRef,
+      { upstreamRefs: {}, inheritedRefs: {} },
+      AbortSignal.timeout(config.verifyTimeoutMs),
+    )
+  } finally {
+    replayStore.close()
+    rmSync(replayDir, { recursive: true, force: true })
   }
+  if (!matchesReplay(receipt, replay.receipt)) throw new Error('Root replay disagrees: ' + runId)
+
   const nodes = store.listNodes(runId)
   if (
     !requests.length ||
@@ -239,7 +263,12 @@ async function audit(store, task, arm) {
   return {
     ...base,
     receipt: root.receiptRef,
-    replay: replay.receiptRef,
+    replay: {
+      matched: true,
+      passed: replay.receipt.passed,
+      exitCode: replay.receipt.exitCode,
+      ...(replay.receipt.reward !== undefined ? { reward: replay.receipt.reward } : {}),
+    },
     delivery: root.deliveryRef,
     nodes: nodes.length,
     depth: Math.max(...nodes.map((n) => n.depth)),
@@ -255,11 +284,19 @@ async function audit(store, task, arm) {
 }
 
 /** @param {string} dir */
-async function report(dir) {
+export async function report(dir) {
   const read = (/** @type {string} */ name) => JSON.parse(readFileSync(join(dir, name + '.json'), 'utf8'))
   const manifest = read('manifest')
   const { ref, arms, complete } = read('status')
   const { tasks, plan } = manifest
+  if (manifest.backend && !isDeepStrictEqual(manifest.backend, executionBackend())) {
+    throw new Error('Replay sandbox differs from the frozen backend')
+  }
+  for (const mount of manifest.readonly ?? []) {
+    if (!manifest.backend || fingerprint(hashTree(mount.source)) !== mount.digest) {
+      throw new Error('Readonly content changed or lacks a frozen digest: ' + mount.target)
+    }
+  }
   if (
     fingerprint(manifest) !== ref ||
     !tasks.length ||
@@ -270,7 +307,7 @@ async function report(dir) {
   ) {
     throw new Error('Invalid manifest or duplicate run')
   }
-  const store = new Store(dir)
+  const store = Store.openReadOnly(dir)
   try {
     store.readBlob(ref)
     const records = []

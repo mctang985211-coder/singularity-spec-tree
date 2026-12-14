@@ -10,6 +10,31 @@ export const mutationSpec = z.strictObject({
   violation: z.string().trim().min(1),
 })
 
+export type MutationCheckResult =
+  | {
+      status: 'accepted' | 'rejected'
+      accepted: boolean
+      candidateRef: string
+      receiptRef: string
+      mutantRef: string
+      mutantReceiptRef: string
+      path: string
+      replacement: string
+      violation: string
+    }
+  | {
+      status: 'error'
+      accepted: false
+      executionError: string
+      candidateRef: string
+      receiptRef: string
+      mutantRef: string
+      mutantReceiptRef: string
+      path: string
+      replacement: string
+      violation: string
+    }
+
 export async function checkMutation(
   deps: RuntimeDeps,
   node: TaskNode,
@@ -19,7 +44,7 @@ export async function checkMutation(
   receiptRef: string,
   mutation: z.infer<typeof mutationSpec>,
   signal: AbortSignal,
-) {
+): Promise<MutationCheckResult> {
   const { store, config } = deps
   const candidate = store.readJson(candidateRef, artifactManifest)
   const file = candidate.files.find((entry) => entry.path === mutation.path)
@@ -47,9 +72,7 @@ export async function checkMutation(
   const { receipt } = trial
   const evidence = { candidateRef, receiptRef, mutantRef, mutantReceiptRef: trial.receiptRef, ...mutation }
   if (receipt.executionError) {
-    throw new ToolArgsError([
-      `Mutation verifier execution error: ${receipt.executionError} ${JSON.stringify(evidence)}`,
-    ])
+    return { ...evidence, status: 'error', accepted: false, executionError: receipt.executionError }
   }
-  return { ...evidence, accepted: receipt.passed }
+  return { ...evidence, status: receipt.passed ? 'accepted' : 'rejected', accepted: receipt.passed }
 }
